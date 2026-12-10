@@ -54,6 +54,13 @@ const ANCHOR_DROP = (() => { const v = parseFloat(env('ANCHOR_DROP', '0.33')); r
 // DEBUG_PREFIX prints one line per request saying what changed in the prompt since the previous
 // request (it includes a short snippet of prompt text). Set DEBUG_PREFIX=false to silence it.
 const DEBUG_PREFIX = env('DEBUG_PREFIX', 'true').toLowerCase() !== 'false';
+// Where the part of the system text that changes from turn to turn (lorebook, memory,
+// scenario: everything after the stable prefix) is sent.
+//   end    : in front of the user's newest message, after the history. The history
+//            then stays cacheable even though that text changes every turn.
+//   system : left in the system prompt, where the frontend put it. The history is
+//            then only cached on turns where the whole system text is unchanged.
+const VOLATILE_PLACEMENT = env('VOLATILE_PLACEMENT', 'end').toLowerCase() === 'system' ? 'system' : 'end';
 const MAX_BODY_BYTES = 64 * 1024 * 1024;
 const VERSION = (() => { try { return require('./package.json').version; } catch { return 'dev'; } })();
 
@@ -278,14 +285,15 @@ async function postWithCompat(body, auth, req, signal) {
 //   2. System: the part of the system text that was identical in every request so
 //      far (cut back to a line break) is sent as its own block and marked; the
 //      rest follows unmarked.
-//   3. History: only while the whole system text is identical to the previous
-//      request.  The proxy picks an "anchor" message and always sends the history
-//      from that message on, so the history it sends only ever grows at the end,
-//      whatever the frontend trims at the front.  When the anchor itself has been
-//      trimmed away, it picks a new one about ANCHOR_DROP of the way into the list.
-//      The end of the history is then marked (the last stable message, or the
-//      last three while the number of re-injected trailing messages is unknown).
-//   4. Guard: three marked requests in a row without a cache read switch marking
+//   3. Changing system text: with VOLATILE_PLACEMENT=end (the default) everything
+//      after the stable prefix is taken out of the system prompt and sent in front
+//      of the user's newest message, so that the history before it stays cacheable.
+//   4. History: the proxy remembers the history it sent and only ever adds to the
+//      end of it, whatever the frontend trims at the front. Once it has outgrown
+//      the largest history the frontend ever sent, the oldest ANCHOR_DROP of it is
+//      dropped. The end of the history is then marked (the last stable message, or
+//      the last three while the number of re-injected trailing messages is unknown).
+//   5. Guard: three marked requests in a row without a cache read switch marking
 //      off until the prefix matches the previous request again.
 
 const CACHEABLE_TYPES = new Set(['text', 'image', 'document', 'tool_use', 'tool_result']);
@@ -293,7 +301,6 @@ const START_PLACEHOLDER = '[Start of conversation]';
 const TTL_MS = CACHE_TTL === '1h' ? 60 * 60 * 1000 : 5 * 60 * 1000;
 const GUARD_MISSES = 3;       // marked requests in a row without a cache read before marking stops
 const GUARD_MAX_COOLDOWN = 64;
-const ANCHOR_KEY_LEN = 3;     // consecutive messages that identify the anchor (one alone may repeat, e.g. "continue")
 const MIN_KEPT_MESSAGES = 4;  // an anchor never leaves fewer messages than this
 const TRAILING_SLACK = 3;     // trailing messages the frontend may re-inject or rewrite each turn
 
@@ -451,34 +458,86 @@ function detectTrailing(prev, cur) {
   return null;
 }
 
-// How the incoming history relates to the previous request's incoming history.
-//   offset     : where this list starts inside the previous one (0 = same start,
-//                > 0 = the frontend trimmed that many messages, -1 = unrelated)
-//   continues  : true when, from there on, the old messages are all still present
-//                (apart from a few re-injected ones at the very end)
-function compareHistory(prevSigs, curSigs) {
-  const offset = prevSigs.length && curSigs.length ? findRun(prevSigs, curSigs.slice(0, 2)) : -1;
-  if (offset < 0) return { offset, continues: false };
-  const overlap = prevSigs.length - offset;
-  return { offset, continues: lcpLength(prevSigs.slice(offset), curSigs) >= Math.max(1, overlap - TRAILING_SLACK) };
+// --- remembered history -----------------------------------------------------
+// The frontend trims the chat to a size that depends on how much other text it
+// sends that turn, so the history it sends starts at a different message from one
+// request to the next. The proxy keeps its own copy of the history it sent and
+// only ever adds to the end of it, so what goes upstream stays cacheable. When the
+// copy has grown past the largest history the frontend ever sent, the oldest part
+// is dropped (a "re-anchor"; the one turn on which the history is written again).
+
+function messageInfo(m) {
+  const json = JSON.stringify((m && m.content) || null);
+  return { sig: sha1((m && m.role) + ':' + json), chars: json.length };
 }
 
-// Index of the new anchor: about `frac` of the way in, on a plain user message. 0 = keep everything.
-function pickAnchor(msgs, frac) {
-  const lo = 1;
-  const hi = msgs.length - MIN_KEPT_MESSAGES;
-  if (!(frac > 0) || hi < lo) return 0;
-  const target = clamp(Math.round(msgs.length * frac), lo, hi);
-  for (let d = 0; d <= msgs.length; d++) {
-    for (const i of d ? [target + d, target - d] : [target]) {
-      if (i >= lo && i <= hi && isPlainUser(msgs[i])) return i;
-    }
+const sumOf = (arr) => arr.reduce((a, b) => a + b, 0);
+
+function newHistory(msgs, infos) {
+  const chars = infos.map((i) => i.chars);
+  return { msgs: msgs.slice(), sigs: infos.map((i) => i.sig), chars, cap: sumOf(chars), trimming: false };
+}
+
+// Brings the remembered history up to date with the incoming list: keeps what was
+// remembered up to the first message that differs, then follows the incoming list.
+// Returns null if the two do not overlap (another chat), otherwise
+//   start     : index in the incoming list of the first remembered message
+//               (negative = that many remembered messages are older than the list)
+//   continues : the old messages are all still there, apart from a few at the very end
+function reconcileHistory(hist, msgs, infos) {
+  const sigs = infos.map((i) => i.sig);
+  let d = findRun(hist.sigs, sigs.slice(0, 2));
+  if (d < 0) {
+    const k = findRun(sigs, hist.sigs.slice(0, 2));
+    if (k < 0) return null;
+    d = -k;
   }
+  let i = Math.max(0, d);
+  while (i < hist.sigs.length && i - d < sigs.length && hist.sigs[i] === sigs[i - d]) i++;
+  // Remembered messages older than the incoming list are only sent again when the
+  // list plainly belongs to the same chat: it agrees with what is remembered on
+  // everything but its last few messages. Otherwise trust the incoming list alone.
+  if (d > 0 && i - d < Math.max(3, sigs.length - 1 - TRAILING_SLACK)) return null;
+  const continues = i >= hist.sigs.length - TRAILING_SLACK;
+  hist.msgs = hist.msgs.slice(0, i).concat(msgs.slice(i - d));
+  hist.sigs = hist.sigs.slice(0, i).concat(sigs.slice(i - d));
+  hist.chars = hist.chars.slice(0, i).concat(infos.slice(i - d).map((x) => x.chars));
+  return { start: -d, continues };
+}
+
+// Index to cut the remembered history at so that about `keepChars` remain,
+// moved to a plain user message. 0 = keep everything.
+function pickCut(hist, keepChars) {
+  const n = hist.msgs.length;
+  const hi = n - MIN_KEPT_MESSAGES;
+  if (hi < 1) return 0;
+  let cut = n;
+  let kept = 0;
+  while (cut > 0 && kept + hist.chars[cut - 1] <= keepChars) { cut--; kept += hist.chars[cut]; }
+  cut = clamp(cut, 1, hi);
+  for (let i = cut; i <= hi; i++) if (isPlainUser(hist.msgs[i])) return i;
+  for (let i = cut - 1; i >= 1; i--) if (isPlainUser(hist.msgs[i])) return i;
   return 0;
 }
 
+function cutHistory(hist, cut) {
+  hist.msgs = hist.msgs.slice(cut);
+  hist.sigs = hist.sigs.slice(cut);
+  hist.chars = hist.chars.slice(cut);
+}
+
+// The text taken out of the system prompt, as the first block of the last user message.
+function volatileBlock(text) {
+  return {
+    type: 'text',
+    text: '[Additional context for this turn, taken from the bot\'s setup (world information, memory, scenario). It comes from the system, not from the user.]\n'
+      + text.trim()
+      + '\n[End of additional context. The user\'s message follows.]\n\n',
+  };
+}
+
 // --- per-API-key memory ----------------------------------------------------
-const MAX_KEYS = 500;
+const MAX_KEYS = 100; // each key remembers one chat's history
 const memory = new Map(); // keyHash -> see getMemory
 
 function getMemory(keyHash) {
@@ -487,9 +546,9 @@ function getMemory(keyHash) {
     memory.delete(keyHash); // refresh LRU position
   } else {
     m = {
-      prev: null,       // the previous request: { sysText, sysBlocks, inSigs, sentSigs, at, stableLen, marked }
+      prev: null,       // the previous request: { sysText, sysBlocks, inSigs, sentSigs, at, stableLen, volatile, marked, histMarked }
       stableRaw: null,  // shortest common system prefix seen between consecutive requests (chars)
-      anchor: null,     // signatures of the first history messages kept
+      hist: null,       // the history as sent upstream: { msgs, sigs, chars, cap, trimming }
       learnedT: null,   // trailing messages the frontend re-injects every turn
       guard: { misses: 0, off: false, trips: 0, cooldown: 1, offCount: 0 },
     };
@@ -515,8 +574,9 @@ function noteCacheResult(mem, usage, tag) {
   console.log(`[cache guard] off after ${GUARD_MISSES} misses (key=…${tag || '?'}): no breakpoints until the prefix matches the previous request again`);
 }
 
-// Mutates body: may split the system text, drop history before the anchor and
-// add cache_control breakpoints. Returns a description for logging.
+// Mutates body: may split the system text, move its changing part to the end,
+// replace the history with the remembered one and add cache_control breakpoints.
+// Returns a description for logging.
 function applyCaching(body, keyHash, tag) {
   if (clientAlreadyCaches(body)) return { skipped: 'client already sets cache_control' };
   normaliseForCaching(body);
@@ -526,6 +586,7 @@ function applyCaching(body, keyHash, tag) {
   const now = Date.now();
   const cc = cacheControl();
   const minChars = minCacheChars(body.model);
+  const gapMs = prev ? now - prev.at : Infinity;
 
   const sysOk = Array.isArray(body.system) && body.system.every((b) => b && b.type === 'text' && typeof b.text === 'string');
   const sysText = sysOk ? body.system.map((b) => b.text).join('') : JSON.stringify(body.system || null);
@@ -535,7 +596,9 @@ function applyCaching(body, keyHash, tag) {
   // starts with the bot. It is not part of the chat, so leave it out of the comparisons.
   const incoming = Array.isArray(body.messages) ? body.messages : [];
   const real = isPlaceholder(incoming[0]) ? incoming.slice(1) : incoming;
-  const inSigs = real.map(messageSig);
+  const infos = real.map(messageInfo);
+  const inSigs = infos.map((i) => i.sig);
+  const inChars = sumOf(infos.map((i) => i.chars));
 
   // 1. How much of the system text has proven stable.
   let sysSame = false;
@@ -545,7 +608,7 @@ function applyCaching(body, keyHash, tag) {
     common = sysSame ? sysText.length : commonPrefixLen(prev.sysText, sysText);
     if (!sysSame && common < minChars) {
       // A different bot: nothing in common worth caching. Start over.
-      mem.stableRaw = null; mem.anchor = null; mem.learnedT = null;
+      mem.stableRaw = null; mem.hist = null; mem.learnedT = null;
     } else {
       mem.stableRaw = mem.stableRaw === null ? common : Math.min(mem.stableRaw, common);
     }
@@ -555,32 +618,56 @@ function applyCaching(body, keyHash, tag) {
     stableLen = sysSame && mem.stableRaw >= sysText.length ? sysText.length : snapToBoundary(sysText, mem.stableRaw);
     if (stableLen < minChars) stableLen = 0;
   }
+  // The part of the system text after the stable prefix: lorebook, memory, scenario.
+  const volatile = stableLen > 0 ? sysText.slice(stableLen) : '';
+  const toEnd = VOLATILE_PLACEMENT === 'end' && volatile.trim().length > 0;
 
-  // 2. Where the history sent upstream starts. Only while the whole system text is
-  //    unchanged; otherwise the history sits behind changed text and cannot be read
-  //    from the cache, so dropping part of it would lose context for nothing.
-  const hist = prev ? compareHistory(prev.inSigs, inSigs) : { offset: -1, continues: false };
-  let start = 0;
+  // 2. The history. It can be read from the cache when everything sent before it
+  //    is unchanged: the whole system text, or (with the changing part moved to
+  //    the end) just its stable prefix.
+  const histMode = CACHING && Boolean(prev) && real.length > 0 && (sysSame || (VOLATILE_PLACEMENT === 'end' && stableLen > 0));
+  let hist = mem.hist;
+  const rec = hist && real.length ? reconcileHistory(hist, real, infos) : null;
+  if (!rec) hist = mem.hist = newHistory(real, infos);
+  hist.cap = Math.max(hist.cap, inChars);
+  // A chat that fits is always sent from its first message. A start that moved
+  // means the frontend is trimming.
+  if (rec && rec.start !== 0) hist.trimming = true;
+  let start = rec ? rec.start : 0;
   let reanchored = false;
   let historyStable = false;
-  if (CACHING && sysSame && real.length) {
-    let pos = mem.anchor ? findRun(inSigs, mem.anchor) : -1;
-    const found = pos >= 0;
-    if (!found) {
-      if (hist.offset > 0) { pos = pickAnchor(real, ANCHOR_DROP); reanchored = true; } // the frontend is trimming: anchor further in
-      else pos = 0;                                                                    // new or short chat: keep everything
+  if (histMode && ANCHOR_DROP > 0) {
+    // Nothing of the history is in the cache if the last request did not mark it
+    // or the cache has expired, so it can be rearranged at no cost.
+    const free = !rec || !prev.histMarked || gapMs >= TTL_MS;
+    const first = hist.sigs[0];
+    if (free && start > 0) { // older messages the frontend still sends: take them back
+      hist.msgs = real.slice(0, start).concat(hist.msgs);
+      hist.sigs = inSigs.slice(0, start).concat(hist.sigs);
+      hist.chars = infos.slice(0, start).map((i) => i.chars).concat(hist.chars);
+      start = 0;
     }
-    start = pos;
-    mem.anchor = inSigs.slice(start, start + ANCHOR_KEY_LEN);
-    // Stable = the old messages are all still there, and the list starts where it
-    // did last time (same anchor, or not trimmed) or has just been given a new anchor.
-    historyStable = hist.continues && (found || hist.offset === 0 || start > 0);
+    const total = sumOf(hist.chars);
+    const keep = (1 - ANCHOR_DROP) * hist.cap;
+    if (total > hist.cap) hist.trimming = true;
+    if (hist.trimming && (total > hist.cap || (free && total > keep))) {
+      const cut = pickCut(hist, keep);
+      cutHistory(hist, cut);
+      start += cut;
+    }
+    reanchored = Boolean(rec) && hist.sigs[0] !== first;
+    historyStable = Boolean(rec) && rec.continues;
+  } else {
+    // No remembered history in use: follow the incoming list as it is.
+    mem.hist = { ...newHistory(real, infos), cap: hist.cap, trimming: hist.trimming };
+    hist = mem.hist;
+    start = 0;
+    historyStable = histMode && Boolean(rec) && rec.continues && rec.start === 0;
   }
 
   // 3. Guard: back on once this request's prefix matches the previous one, close
   //    enough in time for a cache entry to survive.
   const g = mem.guard;
-  const gapMs = prev ? now - prev.at : Infinity;
   const prefixMatches = Boolean(prev) && ((stableLen > 0 && stableLen === prev.stableLen) || (sysSame && historyStable));
   if (g.off) {
     if (g.offCount >= g.cooldown && prefixMatches && gapMs < TTL_MS) {
@@ -595,38 +682,58 @@ function applyCaching(body, keyHash, tag) {
   // 4. Apply.
   const placed = [];
   let dropped = 0;
+  let restored = 0;
+  let moved = 0;
+  let sentHistory = false;
   if (active) {
+    if (histMode && ANCHOR_DROP > 0) {
+      const sent = hist.msgs.slice();
+      if (sent[0].role !== 'user') sent.unshift(placeholderMessage());
+      body.messages = sent;
+      sentHistory = true;
+      dropped = Math.max(0, start);
+      restored = Math.max(0, -start);
+    }
+    const msgs = body.messages;
+    const last = msgs[msgs.length - 1];
     if (stableLen > 0 && markSystemPrefix(body, stableLen, cc)) {
       placed.push(stableLen === sysText.length ? 'system' : `system[first ${stableLen} chars]`);
+      if (toEnd && isPlainUser(last)) {
+        // Only the stable prefix stays in the system prompt; the rest goes in
+        // front of the user's newest message, after the cached history.
+        body.system = body.system.slice(0, body.system.findIndex((b) => b.cache_control) + 1);
+        msgs[msgs.length - 1] = { ...last, content: [volatileBlock(volatile), ...last.content] };
+        moved = volatile.length;
+      }
     } else if (!sysOk && sysSame && markLast(body.system, cc)) {
       placed.push('system');
     }
-    if (sysSame && start > 0) {
-      const sent = real.slice(start);
-      if (sent[0].role !== 'user') sent.unshift(placeholderMessage());
-      body.messages = sent;
-      dropped = start;
-    }
   }
   const msgs = Array.isArray(body.messages) ? body.messages : [];
-  const sentSigs = dropped ? [...(isPlaceholder(msgs[0]) ? [messageSig(msgs[0])] : []), ...inSigs.slice(start)] : incoming.map(messageSig);
-  if (prev && sysSame) {
+  const sentSigs = sentHistory ? [...(isPlaceholder(msgs[0]) ? [messageSig(msgs[0])] : []), ...hist.sigs] : incoming.map(messageSig);
+  if (prev && histMode) {
     const detected = detectTrailing(prev.sentSigs, sentSigs);
     if (detected !== null) mem.learnedT = detected;
   }
   const t = mem.learnedT;
+  let histMarked = false;
   if (active && historyStable) {
     let budget = 4 - placed.length;
     const n = msgs.length;
+    const lastMarkable = moved ? n - 2 : n - 1; // the message carrying the moved text changes every turn
+    // A marked message is copied first: the remembered history must stay unmarked.
+    const mark = (i) => {
+      if (i < 0 || budget <= 0) return;
+      const copy = { ...msgs[i], content: msgs[i].content.map((b) => ({ ...b })) };
+      if (!markLast(copy.content, cc)) return;
+      msgs[i] = copy; budget--; histMarked = true; placed.push(`msg[${i + 1}/${n}]`);
+    };
     if (t !== null) {
-      const idx = n - 1 - t;
-      if (idx >= 0 && budget > 0 && markLast(msgs[idx].content, cc)) { budget--; placed.push(`msg[${idx + 1}/${n}]`); }
+      mark(Math.min(n - 1 - t, lastMarkable));
     } else {
       // Unknown layout yet: cover the last three messages so the real end of
       // history gets a cache write whichever one it is.
-      for (let i = n - 1; i >= 0 && i >= n - 3 && budget > 0; i--) {
-        if (markLast(msgs[i].content, cc)) { budget--; placed.push(`msg[${i + 1}/${n}]`); }
-      }
+      for (let i = lastMarkable; i > lastMarkable - 3; i--) mark(i);
     }
   }
 
@@ -640,8 +747,7 @@ function applyCaching(body, keyHash, tag) {
   }
 
   if (DEBUG_PREFIX) {
-    const msgChars = real.reduce((sum, m) => sum + JSON.stringify((m && m.content) || '').length, 0);
-    let line = `system ${sysBlocks} block(s), ${sysText.length} chars | messages ${real.length}, ${msgChars} chars`;
+    let line = `system ${sysBlocks} block(s), ${sysText.length} chars | messages ${real.length}, ${inChars} chars`;
     if (!prev) {
       line += ' | first request since restart, nothing to compare yet';
     } else {
@@ -653,24 +759,40 @@ function applyCaching(body, keyHash, tag) {
       }
       const shared = lcpLength(prev.inSigs, inSigs);
       line += ` | history: first ${shared} of ${real.length} messages match the previous request`;
-      if (shared === 0 && real.length) line += hist.offset > 0 ? ` (the start of the chat moved on by ${hist.offset})` : ' (the start of the chat moved)';
+      if (shared === 0 && real.length) line += rec && rec.start !== 0 ? ' (the start of the chat moved)' : ' (a different chat)';
     }
     line += ` | stable system: ${stableLen} chars`;
-    line += ` | anchor index ${start}, dropped ${dropped} of ${real.length} messages, re-anchored: ${reanchored ? 'yes' : 'no'}`;
+    if (volatile.length) {
+      line += ` | changing system text: ${volatile.length} chars, ${moved ? 'moved to the end' : 'left in the system prompt'}`;
+      if (prev && typeof prev.volatile === 'string' && prev.volatile.length) {
+        // How much of it repeats from one turn to the next (it is paid in full either way).
+        const before = new Set(prev.volatile.split('\n'));
+        const repeated = sumOf(volatile.split('\n').map((l) => (before.has(l) ? l.length + 1 : 0)));
+        line += ` (${Math.round((100 * Math.min(repeated, volatile.length)) / volatile.length)}% of it in lines also sent last turn, first ${commonPrefixLen(prev.volatile, volatile)} chars identical)`;
+      }
+    }
+    line += ` | placement: ${VOLATILE_PLACEMENT}`;
+    line += ` | anchor index ${start}, dropped ${dropped} of ${real.length} messages${restored ? `, ${restored} older kept from earlier turns` : ''}, re-anchored: ${reanchored ? 'yes' : 'no'}`;
     if (!CACHING) line += ' | CACHE=off';
     else if (g.off) line += ' | cache guard: off';
-    else if (prev && !sysSame) line += ' | history not cached this turn (system text changed)';
+    else if (prev && !histMode) line += ' | history not cached this turn (system text changed)';
     else if (prev && !historyStable) line += ' | history not cached this turn (not yet seen unchanged)';
     console.log(`[prefix key=…${tag || '?'}] ${line}`);
   }
 
-  mem.prev = { sysText, sysBlocks, inSigs, sentSigs, at: now, stableLen, marked: placed.length > 0 };
+  // Share of the sent prompt that is the marked system prefix, to split the
+  // cache read into system and history in the usage line.
+  const sentChars = sysText.length + sumOf(msgs.map((m) => JSON.stringify((m && m.content) || null).length)) - moved;
+  const sysShare = placed.length && stableLen > 0 && sentChars > 0 ? stableLen / sentChars : 0;
+
+  mem.prev = { sysText, sysBlocks, inSigs, sentSigs, at: now, stableLen, volatile, marked: placed.length > 0, histMarked };
 
   if (!CACHING) return { skipped: 'caching switched off (CACHE=off)' };
   if (g.off) return { skipped: 'cache guard is off, no breakpoints' };
   return {
     placed, trailing: t === null ? 'unknown' : t, ttl: CACHE_TTL,
-    stableLen, anchorIndex: start, dropped, reanchored, ifNoRead,
+    stableLen, anchorIndex: start, dropped, restored, reanchored, moved, sysShare, ifNoRead,
+    placement: VOLATILE_PLACEMENT,
     done: placed.length ? (usage) => noteCacheResult(mem, usage, tag) : null,
   };
 }
@@ -732,7 +854,12 @@ function recordUsage(model, usage, tag, cacheInfo) {
       bp = cacheInfo.placed.length
         ? ` | breakpoints: ${cacheInfo.placed.join(', ')} (trailing=${cacheInfo.trailing})`
         : ' | breakpoints: none (nothing has proven stable yet)';
-      if (cacheInfo.dropped) bp += ` | history from message ${cacheInfo.anchorIndex + 1}, ${cacheInfo.dropped} older dropped${cacheInfo.reanchored ? ' (re-anchored)' : ''}`;
+      if (read && cacheInfo.sysShare) {
+        const sysRead = cacheInfo.placed.some((p) => p.startsWith('msg[')) ? Math.min(read, Math.round(totalIn * cacheInfo.sysShare)) : read;
+        bp += ` | cache read ≈ ${sysRead} system + ${read - sysRead} history`;
+      }
+      if (cacheInfo.moved) bp += ` | placement=end: ${cacheInfo.moved} chars of changing system text sent after the history`;
+      if (cacheInfo.dropped || cacheInfo.restored || cacheInfo.reanchored) bp += ` | history: ${cacheInfo.dropped} older dropped${cacheInfo.restored ? `, ${cacheInfo.restored} kept from earlier turns` : ''}${cacheInfo.reanchored ? ' (re-anchored)' : ''}`;
       if (cacheInfo.placed.length && !read && cacheInfo.ifNoRead) bp += ` | no cache read: ${cacheInfo.ifNoRead}`;
     }
     const cp = cacheInfo && cacheInfo.compat ? ` | compat: ${cacheInfo.compat.join(', ')}` : '';
@@ -1170,6 +1297,7 @@ function healthJson() {
     cacheTtl: CACHE_TTL,
     caching: CACHING ? 'on' : 'off',
     anchorDrop: ANCHOR_DROP,
+    volatilePlacement: VOLATILE_PLACEMENT,
     effort: EFFORT || 'model default',
     warnings: CONFIG_WARNINGS,
     uptimeSec: Math.floor(process.uptime()),
@@ -1309,7 +1437,7 @@ if (require.main === module) {
     console.log(`  upstream : ${UPSTREAM}`);
     console.log(`  mode     : ${SERVER_KEY_USABLE ? 'server-key — clients send PROXY_KEY, Anthropic key stays on the server' : 'bring-your-own-key — clients send their own sk-ant- key'}`);
     console.log(`  cache TTL: ${CACHE_TTL}`);
-    console.log(`  caching  : ${CACHING ? 'on' : 'OFF (CACHE=off)'} | anchor drop: ${ANCHOR_DROP} | effort: ${EFFORT || 'model default'} | thinking headroom: ${THINKING_HEADROOM} | prefix diagnostics: ${DEBUG_PREFIX ? 'on' : 'off'}`);
+    console.log(`  caching  : ${CACHING ? 'on' : 'OFF (CACHE=off)'} | anchor drop: ${ANCHOR_DROP} | changing system text: ${VOLATILE_PLACEMENT === 'end' ? 'moved to the end (VOLATILE_PLACEMENT=end)' : 'left in place (VOLATILE_PLACEMENT=system)'} | effort: ${EFFORT || 'model default'} | thinking headroom: ${THINKING_HEADROOM} | prefix diagnostics: ${DEBUG_PREFIX ? 'on' : 'off'}`);
     for (const w of CONFIG_WARNINGS) console.log(`  WARNING  : ${w}`);
   });
 }

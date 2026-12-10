@@ -60,28 +60,34 @@ const systemText = (body) => body.system.map((b) => b.text).join('');
 const tests = [];
 const test = (name, fn) => tests.push([name, fn]);
 
-function load() {
+// A fresh copy of the proxy, configured by environment variables.
+function load(placement) {
   process.env.ANTHROPIC_BASE_URL = `http://127.0.0.1:${mock.address().port}`;
   process.env.LOG_REQUESTS = 'false';
   process.env.DEBUG_PREFIX = 'false';
   delete process.env.CACHE;
   delete process.env.ANTHROPIC_API_KEY;
   delete process.env.PROXY_KEY;
+  if (placement) process.env.VOLATILE_PLACEMENT = placement; else delete process.env.VOLATILE_PLACEMENT;
+  delete require.cache[require.resolve('../server.js')];
   return require('../server.js');
 }
 
-let proxy;
-function plan(key, oa) {
-  const body = proxy.openaiToAnthropic(oa);
-  const info = proxy.applyCaching(body, key, 'test');
+let proxy;       // default settings (changing system text is moved to the end)
+let proxySystem; // VOLATILE_PLACEMENT=system
+function planWith(p, key, oa) {
+  const body = p.openaiToAnthropic(oa);
+  const info = p.applyCaching(body, key, 'test');
   return { body, info };
 }
+const plan = (key, oa) => planWith(proxy, key, oa);
+const textOf = (message) => message.content.map((b) => b.text).join('');
 
-test('system text that changes mid-way: request 2 marks only the stable system prefix', () => {
+test('VOLATILE_PLACEMENT=system, system text that changes mid-way: request 2 marks only the stable system prefix', () => {
   const sys = (n) => STABLE + insert(n) + SCENARIO;
-  const r1 = plan('changing', request(40, sys(6800)));
-  const r2 = plan('changing', request(41, sys(0)));
-  const r3 = plan('changing', request(42, sys(5200)));
+  const r1 = planWith(proxySystem, 'changing', request(40, sys(6800)));
+  const r2 = planWith(proxySystem, 'changing', request(41, sys(0)));
+  const r3 = planWith(proxySystem, 'changing', request(42, sys(5200)));
 
   assert.deepStrictEqual(marksIn(r1.body), [], 'first request after a restart has no breakpoints');
 
@@ -96,6 +102,102 @@ test('system text that changes mid-way: request 2 marks only the stable system p
   assert.deepStrictEqual(r3.body.system[0], r2.body.system[0], 'request 3 sends the same marked block, so it reads the cache');
   assert.strictEqual(systemText(r3.body), sys(5200));
   assert.strictEqual(r3.body.messages.length, SENT_FULL);
+});
+
+test('changing system text is moved to the end: identical system block and identical history up to the final user message', () => {
+  const sys = (n) => STABLE + insert(n) + SCENARIO;
+  // A bigger lorebook leaves the frontend less room for history, so the window changes too.
+  const r1 = plan('end', request(40, sys(6800), { window: 16 }));
+  const r2 = plan('end', request(41, sys(0), { window: 30 }));
+  const r3 = plan('end', request(42, sys(5200), { window: 12 }));
+
+  assert.deepStrictEqual(marksIn(r1.body), [], 'first request after a restart has no breakpoints');
+  assert.strictEqual(systemText(r1.body), sys(6800), 'and is sent as it came');
+
+  for (const [r, n] of [[r2, 0], [r3, 5200]]) {
+    assert.strictEqual(r.body.system.length, 1, 'the system prompt is only the stable prefix');
+    assert.strictEqual(r.body.system[0].text, STABLE);
+    assert.ok(r.body.system[0].cache_control, 'and it is marked');
+    const last = r.body.messages[r.body.messages.length - 1];
+    assert.strictEqual(last.role, 'user');
+    assert.ok(last.content[0].text.includes((insert(n) + SCENARIO).trim()), 'the rest of the system text is in the final user message');
+    assert.strictEqual(STABLE + insert(n) + SCENARIO, r.body.system[0].text + insert(n) + SCENARIO, 'no system text is lost');
+    assert.ok(textOf(last).endsWith(`User message ${n ? 42 : 41}: tell me more about day ${n ? 42 : 41}.`), 'the user\'s own message comes last');
+    assert.ok(!last.content.some((b) => b.cache_control), 'the message carrying the changing text is not marked');
+    assert.ok(marksIn(r.body).length <= 4);
+  }
+  assert.deepStrictEqual(r3.body.system, r2.body.system, 'identical system block although the lorebook text differs');
+
+  const shared = r2.body.messages.length - 1; // everything before request 2's final user message
+  assert.strictEqual(strip(r3.body.messages.slice(0, shared)), strip(r2.body.messages.slice(0, shared)), 'identical history up to the final user message');
+  assert.strictEqual(textOf(r3.body.messages[shared]), 'User message 41: tell me more about day 41.', 'that message is then sent as the user wrote it');
+  assert.strictEqual(r3.body.messages.length, r2.body.messages.length + 2);
+  assert.ok(r3.body.messages.length > 12 + 1, 'the history does not shrink when the frontend sends less of it');
+  assert.ok(marksIn(r2.body).includes(`msg[${r2.body.messages.length - 2}]`), 'request 2 marks the last message before the final user message');
+  assert.ok(marksIn(r3.body).includes(`msg[${r3.body.messages.length - 2}]`));
+});
+
+test('changing system text and a history window that jumps around: the history sent only grows at the end', () => {
+  const lore = [6800, 0, 5200, 3000, 6100, 1200, 4500];
+  const windows = [16, 30, 20, 24, 16, 28, 22];
+  let prev = null;
+  let moves = 0;
+  for (let k = 40; k <= 75; k++) {
+    const i = (k - 40) % lore.length;
+    const r = plan('jumpy', request(k, STABLE + insert(lore[i]) + SCENARIO, { window: windows[i] }));
+    assert.ok(marksIn(r.body).length <= 4);
+    assert.strictEqual(r.body.messages[0].role, 'user');
+    if (k > 40) assert.deepStrictEqual(r.body.system, [{ type: 'text', text: STABLE, cache_control: { type: 'ephemeral' } }]);
+    if (k > 41) assert.ok(r.body.messages.length >= 18, `turn ${k} sent ${r.body.messages.length} messages`);
+    if (r.info.reanchored) moves++;
+    else if (k > 41) {
+      const shared = prev.body.messages.length - 1;
+      assert.strictEqual(strip(r.body.messages.slice(0, shared)), strip(prev.body.messages.slice(0, shared)), `turn ${k} only adds to the end`);
+      assert.ok(marksIn(r.body).some((m) => m.startsWith('msg[')), `turn ${k} marks the history`);
+    }
+    prev = r;
+  }
+  assert.ok(moves >= 2 && moves <= 8, `re-anchors every few turns, not every turn (${moves} moves in 35 turns)`);
+});
+
+// The remembered history must never bring back something the chat no longer contains.
+const custom = (chat, system, window) => ({ model: 'claude-opus-5-5', max_tokens: 500, messages: [{ role: 'system', content: system }, ...chat.slice(-window)] });
+const allText = (body) => body.messages.map(textOf).join('\n');
+
+test('deleting the last messages and carrying on: the deleted messages are not sent again', () => {
+  const sys = (n) => STABLE + insert(n) + SCENARIO;
+  for (let k = 40; k <= 44; k++) plan('rewind', request(k, sys(k % 2 ? 0 : 5000), { window: k % 2 ? 30 : 16 }));
+  const chat = chatUpTo(44).slice(0, -5); // back to the bot's reply 41
+  chat.push({ role: 'user', content: 'Actually, let us go to the beach instead.' });
+  const r = plan('rewind', custom(chat, sys(5000), 16));
+  const text = allText(r.body);
+  for (const gone of ['User message 42:', 'Bot reply 42:', 'User message 43:', 'Bot reply 43:', 'User message 44:']) {
+    assert.ok(!text.includes(gone), `"${gone}" was deleted and must not be sent`);
+  }
+  assert.ok(text.includes('Bot reply 41:') && text.endsWith('Actually, let us go to the beach instead.'));
+  assert.ok(r.body.messages.length > 16 + 1, 'older history is still kept');
+});
+
+test('editing an earlier message: the edited text is sent, the old text is not', () => {
+  const sys = (n) => STABLE + insert(n) + SCENARIO;
+  for (let k = 40; k <= 43; k++) plan('edit', request(k, sys(k % 2 ? 0 : 5000), { window: k % 2 ? 30 : 16 }));
+  const chat = chatUpTo(44);
+  const at = chat.findIndex((m) => m.content.startsWith('User message 40:'));
+  chat[at] = { role: 'user', content: 'Edited: I never asked about day 40.' };
+  const r = plan('edit', custom(chat, sys(5000), 16));
+  const text = allText(r.body);
+  assert.ok(text.includes('Edited: I never asked about day 40.'));
+  assert.ok(!text.includes('User message 40:'), 'the old version of the edited message must not be sent');
+});
+
+test('another chat with the same bot: nothing from the first chat is sent', () => {
+  const sys = (n) => STABLE + insert(n) + SCENARIO;
+  for (let k = 40; k <= 43; k++) plan('two-chats', request(k, sys(k % 2 ? 0 : 5000), { window: k % 2 ? 30 : 16 }));
+  for (const [k, window] of [[3, 1000], [50, 16], [1, 1000]]) {
+    const r = plan('two-chats', request(k, sys(3000), { window, userText: 'Second chat: hello again.' }));
+    assert.ok(!allText(r.body).includes('User message'), `chat 2 at turn ${k} contains a message from chat 1`);
+    assert.strictEqual(r.body.messages.length, Math.min(window, 2 * k) + 1, 'and is sent as it came');
+  }
 });
 
 test('unchanged system, trimmed history: the anchored history of request 2 reappears byte-identical in request 3', () => {
@@ -230,6 +332,7 @@ test('CACHE=off adds no breakpoints and drops no history', () => {
 
 (async () => {
   await new Promise((r) => mock.listen(0, '127.0.0.1', r));
+  proxySystem = load('system');
   proxy = load();
   await new Promise((r) => proxy.server.listen(0, '127.0.0.1', r));
   let failed = 0;
