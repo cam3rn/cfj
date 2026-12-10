@@ -37,12 +37,18 @@ const DEFAULT_MAX_TOKENS = parseInt(env('DEFAULT_MAX_TOKENS', '2048'), 10) || 20
 const ANTHROPIC_VERSION = env('ANTHROPIC_VERSION', '2023-06-01');
 const LOG_REQUESTS = env('LOG_REQUESTS', 'true').toLowerCase() !== 'false';
 const PROXY_ADMIN = env('PROXY_ADMIN');
-// Thinking depth for models with always-on adaptive thinking (5.x). Roleplay rarely benefits from
-// deep thinking and thinking tokens are billed as output, so "low" is the cheap default.
+// Effort for models with always-on adaptive thinking (5.x). Effort shapes the whole reply, not only
+// the thinking: "low" gave thin scenes with few characters, so "medium" is the default.
 // Allowed: low | medium | high | xhigh | max | "" (empty = leave the model's own default).
-const EFFORT = (() => { const e = env('EFFORT', 'low').toLowerCase(); return ['low', 'medium', 'high', 'xhigh', 'max'].includes(e) ? e : ''; })();
+const EFFORT = (() => { const e = env('EFFORT', 'medium').toLowerCase(); return ['low', 'medium', 'high', 'xhigh', 'max'].includes(e) ? e : ''; })();
 // Extra max_tokens granted on thinking models so the reply isn't cut off before any text appears.
-const THINKING_HEADROOM = Math.max(0, parseInt(env('THINKING_HEADROOM', '1024'), 10) || 0);
+const THINKING_HEADROOM = Math.max(0, parseInt(env('THINKING_HEADROOM', '2048'), 10) || 0);
+// CACHE=off sends requests without cache breakpoints, at the normal input price.
+// Use it while the cache is not hitting, because a cache write costs more than plain input.
+const CACHING = env('CACHE', 'on').toLowerCase() !== 'off';
+// DEBUG_PREFIX prints one line per request saying what changed in the prompt since the previous
+// request (it includes a short snippet of prompt text). Set DEBUG_PREFIX=false to silence it.
+const DEBUG_PREFIX = env('DEBUG_PREFIX', 'true').toLowerCase() !== 'false';
 const MAX_BODY_BYTES = 64 * 1024 * 1024;
 const VERSION = (() => { try { return require('./package.json').version; } catch { return 'dev'; } })();
 
@@ -362,14 +368,50 @@ function detectTrailing(prev, cur) {
   return null;
 }
 
+// Says what changed in the prompt since the previous request from the same key.
+// A cache hit needs an identical prefix, so this shows exactly where the prefix breaks.
+function describePrefixChange(mem, body, sigs) {
+  const sys = (Array.isArray(body.system) ? body.system : []).filter((b) => b && b.type === 'text' && typeof b.text === 'string').map((b) => b.text);
+  const msgs = Array.isArray(body.messages) ? body.messages : [];
+  const sysChars = sys.reduce((n, s) => n + s.length, 0);
+  const msgChars = msgs.reduce((n, m) => n + JSON.stringify((m && m.content) || '').length, 0);
+  let out = `system ${sys.length} block(s), ${sysChars} chars | messages ${msgs.length}, ${msgChars} chars`;
+  const prev = mem.prevDiag;
+  if (!prev) {
+    out += ' | first request since restart, nothing to compare yet';
+  } else {
+    if (prev.sigs[0] === sigs[0]) {
+      out += ' | system: SAME as previous request';
+    } else {
+      let bi = 0;
+      while (bi < sys.length && bi < prev.sys.length && sys[bi] === prev.sys[bi]) bi++;
+      const a = prev.sys[bi] || '';
+      const b = sys[bi] || '';
+      const lim = Math.min(a.length, b.length);
+      let ci = 0;
+      while (ci < lim && a.charCodeAt(ci) === b.charCodeAt(ci)) ci++;
+      const at = sys.slice(0, bi).reduce((n, s) => n + s.length, 0) + ci;
+      const snip = (s) => JSON.stringify(s.slice(Math.max(0, ci - 40), ci + 80));
+      out += ` | system: CHANGED at char ${at} of ${sysChars} (block ${bi + 1} of ${sys.length}, was ${prev.sys.reduce((n, s) => n + s.length, 0)} chars) | was ${snip(a)} | now ${snip(b)}`;
+    }
+    const shared = lcpLength(prev.sigs.slice(1), sigs.slice(1));
+    out += ` | history: first ${shared} of ${msgs.length} messages match the previous request`;
+    if (shared === 0 && msgs.length) out += ' (the start of the chat moved)';
+  }
+  mem.prevDiag = { sys, sigs };
+  return out;
+}
+
 // Mutates body: adds cache_control breakpoints. Returns a description for logging.
-function applyCaching(body, keyHash) {
+function applyCaching(body, keyHash, tag) {
   if (clientAlreadyCaches(body)) return { skipped: 'client already sets cache_control' };
   normaliseForCaching(body);
 
   const cc = cacheControl();
   const mem = getMemory(keyHash);
   const sigs = messageSignatures(body);
+  if (DEBUG_PREFIX) console.log(`[prefix key=…${tag || '?'}] ${describePrefixChange(mem, body, sigs)}`);
+  if (!CACHING) return { skipped: 'caching switched off (CACHE=off)' };
 
   // Find the most similar recent request (same system prompt + longest shared history).
   let best = null;
@@ -542,7 +584,7 @@ function explainUpstreamError(status, text, auth) {
 async function handleNativeMessages(req, res, body, auth) {
   if (body.model) body.model = normaliseModel(body.model);
   const compat = applyModelCompat(body);
-  const cacheInfo = applyCaching(body, sha1(auth.key));
+  const cacheInfo = applyCaching(body, sha1(auth.key), auth.tag);
   if (compat.length) cacheInfo.compat = compat;
   const ac = abortOnClientClose(res);
   let upstream;
@@ -767,7 +809,7 @@ async function handleChatCompletions(req, res, oaBody, auth) {
   if (!body.model) return sendError(req, res, 400, 'Missing "model". Put a Claude model id (e.g. claude-sonnet-5-5) in the Model field.', 'openai');
 
   const compat = applyModelCompat(body);
-  const cacheInfo = applyCaching(body, sha1(auth.key));
+  const cacheInfo = applyCaching(body, sha1(auth.key), auth.tag);
   if (compat.length) cacheInfo.compat = compat;
   const ac = abortOnClientClose(res);
   let upstream;
@@ -889,6 +931,7 @@ function healthJson() {
     version: VERSION,
     mode: SERVER_KEY_USABLE ? 'server-key (PROXY_KEY)' : 'bring-your-own-key',
     cacheTtl: CACHE_TTL,
+    caching: CACHING ? 'on' : 'off',
     effort: EFFORT || 'model default',
     warnings: CONFIG_WARNINGS,
     uptimeSec: Math.floor(process.uptime()),
@@ -1028,6 +1071,7 @@ if (require.main === module) {
     console.log(`  upstream : ${UPSTREAM}`);
     console.log(`  mode     : ${SERVER_KEY_USABLE ? 'server-key — clients send PROXY_KEY, Anthropic key stays on the server' : 'bring-your-own-key — clients send their own sk-ant- key'}`);
     console.log(`  cache TTL: ${CACHE_TTL}`);
+    console.log(`  caching  : ${CACHING ? 'on' : 'OFF (CACHE=off)'} | effort: ${EFFORT || 'model default'} | prefix diagnostics: ${DEBUG_PREFIX ? 'on' : 'off'}`);
     for (const w of CONFIG_WARNINGS) console.log(`  WARNING  : ${w}`);
   });
 }
