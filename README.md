@@ -24,9 +24,9 @@ your bill typically drops by **80–90%**. Output tokens cost the same as before
 
 It also makes JanitorAI work with the current **5.x models** at all: Opus 5.5, Sonnet 5.5,
 Haiku 5.5 and Fable 5.1 reject the `temperature` setting JanitorAI always sends (and a few other
-things) with an error. The proxy strips what the model will not accept, keeps thinking on the cheap
-`low` effort level for roleplay, and leaves room in `max_tokens` so replies don't get cut off before
-any text appears.
+things) with an error. The proxy strips what the model will not accept, sets the thinking effort
+(`medium` by default), and leaves room in `max_tokens` so replies don't get cut off before any text
+appears.
 
 Zero dependencies, one file, runs on Render's free tier.
 
@@ -108,33 +108,61 @@ The proxy's landing page shows these with your real URL filled in.
 
 ## Checking that it saves money
 
-Render → your service → **Logs**. Every message prints one line:
+Render → your service → **Logs**. Every message prints two lines:
 
 ```
-[usage key=…proxy] claude-sonnet-5-5 | input 9342 = cached 9000 (96%) + newly-cached 300 + uncached 42 | output 180 | this turn: $0.0021 instead of $0.0187 | saved so far ≈ $0.31 | breakpoints: system, msg[14/15] (trailing=1) | compat: dropped temperature, effort=low, max_tokens +1024 for thinking
+[prefix key=…proxy] system 1 block(s), 71310 chars | messages 55, 121420 chars | system: SAME as previous request | history: first 0 of 55 messages match the previous request (the start of the chat moved on by 2) | stable system: 71310 chars | anchor index 16, dropped 16 of 55 messages, re-anchored: no
+[usage key=…proxy] claude-opus-5-5 | input 55649 = cached 54059 (97%) + newly-cached 1590 + uncached 0 | output 600 | this turn: $0.0188 instead of $0.2226 | saved so far ≈ $0.15 | breakpoints: system, msg[39/39] (trailing=0) | history from message 17, 16 older dropped | compat: dropped temperature, effort=medium, max_tokens +2048 for thinking
 ```
 
-* **cached** — tokens read from cache (the cheap ones). From the second message of a chat this
-  should be nearly everything.
-* **newly-cached** — tokens written to cache this turn (normally the previous reply + your new message).
-* **trailing=N** — how many re-injected trailing blocks (jailbreak / custom prompt) the proxy
-  detected and is keeping *outside* the cached prefix. `unknown` on the first message is normal.
-* **compat** — what was adjusted for the model.
+The `[usage` line:
+
+* **cached**: tokens read from cache (the cheap ones). From the third message after a restart this
+  should be most of the input.
+* **newly-cached**: tokens written to cache this turn (normally the previous reply + your new message).
+* **breakpoints**: what was marked. `none (nothing has proven stable yet)` on the first message
+  after a restart is normal.
+* **trailing=N**: how many re-injected trailing blocks (jailbreak / custom prompt) the proxy
+  detected and is keeping *outside* the cached prefix.
+* **no cache read: …**: shown when a marked request read nothing, with the reason (first write,
+  cache expired, or unexpected).
+* **compat**: what was adjusted for the model.
+
+The `[prefix` line says what changed since the previous request, which is what decides whether the
+cache can hit: where the system text changed, whether the start of the chat moved, how much of the
+system text is treated as stable, and where the history sent to Anthropic starts (`anchor index`,
+`dropped`, `re-anchored`). It contains a short snippet of prompt text; `DEBUG_PREFIX=false`
+silences it.
 
 `https://YOUR-APP.onrender.com/stats` shows running totals; the landing page shows a summary.
 
 ### How the breakpoints are placed (why this isn't just "turn on caching")
 
-Anthropic only writes a cache entry at the exact block you mark, and only re-uses it when a later
-request has an identical prefix ending at a marked spot. Roleplay front-ends re-inject something at
-the **end** of every request that is not part of the saved history (a jailbreak / custom prompt
-block). Mark that, and you write an entry no later request can ever hit — which is what Anthropic's
-own top-level "automatic caching" would do here.
+Anthropic's cache is a prefix match: an entry written at a marked block is only read back when a
+later request is byte-identical up to that block. A cache write costs more than plain input (1.25×,
+or 2× with the 1-hour cache), so a mark on text that changes next turn is money spent for nothing.
+JanitorAI breaks the prefix in two places: lorebook / memory entries inserted into the bot
+definition change from turn to turn, and the chat history is trimmed to a fixed size, so its first
+message changes as the chat grows.
 
-So the proxy (1) always marks the end of the system prompt, (2) watches a couple of turns to work
-out how many trailing blocks JanitorAI re-injects and marks the last *real* history message instead,
-and (3) on the first turn of a chat marks the last three messages so the real end-of-history gets a
-cache write whichever one it is. Breakpoints are free; you only pay for actual writes and reads.
+So the proxy only marks what has already proven stable:
+
+1. **Nothing on the first request after a restart.** There is nothing to compare it with yet.
+2. **Stable system prefix.** The part of the system text that was identical in every request so far
+   (cut back to a line break) is sent as its own block and marked. The rest follows unmarked.
+3. **History anchor.** Only while the whole system text is identical to the previous request. If
+   JanitorAI is trimming the start of the chat, the proxy picks an *anchor* message about a third of
+   the way in (`ANCHOR_DROP`) and sends the history from there on. The history it sends then only
+   grows at the end, so it can be read from the cache, until JanitorAI trims the anchor away and a
+   new one is picked (that turn re-writes the history once). A chat short enough not to be trimmed
+   loses nothing. The trade-off: after an anchor move the model sees about a third less old history
+   than JanitorAI sent.
+4. **Guard.** Three marked requests in a row without any cache read log
+   `[cache guard] off after 3 misses` and stop the marking, so you are not charged the write price
+   for nothing. It comes back on when a request's prefix matches the previous one again.
+
+The fix that matters most is in JanitorAI itself: if a lorebook, script or memory entry keeps
+changing the bot definition, only the text before it can be cached, and the history not at all.
 
 ## Settings
 
@@ -145,8 +173,11 @@ All are environment variables on Render (service → **Environment**).
 | `ANTHROPIC_API_KEY` | – | Server-side Anthropic key. Needs `PROXY_KEY` too, otherwise it is ignored (the page warns you). |
 | `PROXY_KEY` | – | Password clients send as their API key to use the server-side key. |
 | `CACHE_TTL` | `5m` | `5m` or `1h`. See below. |
-| `EFFORT` | `low` | Thinking depth on 5.x models: `low`, `medium`, `high`, `xhigh`, `max`, or empty for the model's default. Thinking tokens are billed as output, so `low` is the cheap choice for roleplay. |
-| `THINKING_HEADROOM` | `1024` | Extra `max_tokens` granted on thinking models so the reply isn't cut off before any text. `0` to disable. |
+| `CACHE` | `on` | `off` sends requests without any breakpoints and drops no history, at the normal input price. |
+| `ANCHOR_DROP` | `0.33` | How far into a trimmed history a new anchor is placed (`0.33` = drop the oldest third). Smaller keeps more history but moves the anchor more often; `0` never drops anything, and a trimmed history is then not cached. |
+| `EFFORT` | `medium` | Thinking depth on 5.x models: `low`, `medium`, `high`, `xhigh`, `max`, or empty for the model's default. Thinking tokens are billed as output; `low` is cheaper but gives thinner replies. |
+| `THINKING_HEADROOM` | `2048` | Extra `max_tokens` granted on thinking models so the reply isn't cut off before any text. `0` to disable. |
+| `DEBUG_PREFIX` | `true` | Print the `[prefix` line per message (includes a short snippet of prompt text). |
 | `DEFAULT_MAX_TOKENS` | `2048` | Used when JanitorAI sends no / zero max tokens. |
 | `PROXY_ADMIN` | – | Shown on the landing page as "hosted by …" (optional). |
 | `LOG_REQUESTS` | `true` | Print the per-message usage line. Keys are never logged. |
@@ -168,7 +199,7 @@ every pause means the whole prompt gets re-written at 1.25× — then `1h` works
 
 ```
 npm start      # listens on :10000 — set the variables from .env.example first
-npm test       # 25 end-to-end tests against a mock Anthropic server
+npm test       # caching tests with fake requests and a mock Anthropic server (costs nothing)
 ```
 
 A `Dockerfile` is included for Railway, Fly.io, Koyeb or a VPS; set the same environment variables.
@@ -187,6 +218,7 @@ people keep a free instance awake with a free uptime monitor pinging `/health` e
 | `PROXY ERROR 404: model: …` | Typo in the Model field. Use e.g. `claude-sonnet-5-5`. |
 | `400 … credit balance` | Top up at console.anthropic.com. |
 | Replies are blank / `[The reply hit the max-tokens limit…]` | Raise *Max tokens* in JanitorAI's generation settings, or raise `THINKING_HEADROOM`. |
-| `cached` is always 0 in the logs | Prompt under the model's minimum cacheable size (512 tokens on 5.x models), or you're pausing longer than `CACHE_TTL` between messages. |
-| Cache keeps re-writing every turn (`newly-cached` ≈ whole prompt) | Something above your new message changes each turn: context-size truncation (raise it or start a new chat), an edited card/persona/custom prompt, or a switch of model/settings. |
+| `cached` is always 0 in the logs | Read the end of the `[usage` line: `breakpoints: none` means nothing has repeated yet (first message after a restart, or the whole prompt changes every turn); `no cache read: …` gives the reason otherwise, usually a pause longer than `CACHE_TTL`. |
+| Only about a third of the input is cached | The `[prefix` line says `system: CHANGED at char …`: something (a lorebook, script or memory entry) is inserting text into the bot definition that changes every turn. Only the text before it can be cached. Turn it off in JanitorAI. |
+| `[cache guard] off after 3 misses` | Three marked requests in a row read nothing from the cache, so marking stopped. Usually pauses longer than `CACHE_TTL` (try `CACHE_TTL=1h`). It turns itself back on. |
 | *"Network error"* in JanitorAI when saving | JanitorAI quirk: Edit → Save Changes twice, Save Settings, reload, test again. |
