@@ -1,6 +1,6 @@
 {
   "name": "janitor-claude-cache-proxy",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "description": "Proxy between JanitorAI and the Anthropic API that adds prompt-caching breakpoints to every request.",
   "main": "server.js",
   "private": true,

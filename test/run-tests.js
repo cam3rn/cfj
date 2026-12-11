@@ -61,7 +61,7 @@ const tests = [];
 const test = (name, fn) => tests.push([name, fn]);
 
 // A fresh copy of the proxy, configured by environment variables.
-function load(placement) {
+function load(placement, loreCache) {
   process.env.ANTHROPIC_BASE_URL = `http://127.0.0.1:${mock.address().port}`;
   process.env.LOG_REQUESTS = 'false';
   process.env.DEBUG_PREFIX = 'false';
@@ -69,12 +69,14 @@ function load(placement) {
   delete process.env.ANTHROPIC_API_KEY;
   delete process.env.PROXY_KEY;
   if (placement) process.env.VOLATILE_PLACEMENT = placement; else delete process.env.VOLATILE_PLACEMENT;
+  if (loreCache) process.env.LORE_CACHE = loreCache; else delete process.env.LORE_CACHE;
   delete require.cache[require.resolve('../server.js')];
   return require('../server.js');
 }
 
 let proxy;       // default settings (changing system text is moved to the end)
 let proxySystem; // VOLATILE_PLACEMENT=system
+let proxyNoLore; // LORE_CACHE=off
 function planWith(p, key, oa) {
   const body = p.openaiToAnthropic(oa);
   const info = p.applyCaching(body, key, 'test');
@@ -312,6 +314,126 @@ test('guard: three marked requests without a cache read turn breakpoints off, a 
   }
 });
 
+// ---- lorebook text that repeats ---------------------------------------------
+// After the stable definition: a memory block that is rewritten every turn and sits
+// in a different place on alternate turns, a scenario, always-on lore, "arc" entries
+// that come and go, and closing rules.
+const loreLines = (tag, n) => Array.from({ length: n }, (_, i) => `${tag} line ${i}: ${'the hero course trains at ground beta. '.repeat(6)}\n`).join('');
+const ALWAYS = loreLines('Always-on lore', 24);
+const ARC = (i) => `Arc: **Season ${i}**\n` + loreLines(`Arc ${i}`, 12);
+const RULES = '{{user}} is your roleplay partner.\n' + loreLines('Rule', 8);
+const memoryBlock = (k) => `[[MEMORY_START]]\nStory so far: what happened up to turn ${k}, told differently each time (${k * 7919}).\n[[MEMORY_END]]\n`;
+const loreSystem = (k, arcs, { always = true } = {}) => STABLE + (k % 2 ? memoryBlock(k) : '') + SCENARIO + (always ? ALWAYS : '') + arcs.map(ARC).join('') + RULES + (k % 2 ? '' : memoryBlock(k));
+const cachedLore = (body) => body.system.slice(1).map((b) => b.text).join('');
+const movedText = (body) => { const first = body.messages[body.messages.length - 1].content[0].text; return first.startsWith('[Additional context') ? first : ''; };
+
+test('lorebook text that repeats is sent as a cached system block, only what changed goes after the history, nothing is lost', () => {
+  const r1 = plan('lore', request(40, loreSystem(40, [1, 2])));
+  const r2 = plan('lore', request(41, loreSystem(41, [1, 2])));
+  const r3 = plan('lore', request(42, loreSystem(42, [1, 2])));
+
+  assert.deepStrictEqual(marksIn(r1.body), [], 'first request after a restart has no breakpoints');
+
+  for (const [r, k] of [[r2, 41], [r3, 42]]) {
+    assert.strictEqual(r.body.system[0].text, STABLE, 'the first block is still the stable definition');
+    assert.ok(r.body.system.length >= 2 && r.body.system.every((b) => b.cache_control), 'the repeating lore follows as marked system blocks');
+    const lore = cachedLore(r.body);
+    for (const part of [SCENARIO, ALWAYS, ARC(1), ARC(2), RULES]) assert.ok(lore.includes(part), 'the repeating text is in the cached block');
+    assert.ok(!lore.includes('Story so far'), 'the memory block, which changes every turn, is not');
+    const moved = movedText(r.body);
+    assert.ok(moved.includes(`what happened up to turn ${k},`), 'this turn\'s memory block is sent in front of the user\'s message');
+    assert.ok(!moved.includes('Always-on lore line 3:') && !moved.includes('Arc 1 line 3:'), 'and the cached text is not sent a second time');
+    // every line of the changing system text is sent exactly once
+    for (const line of loreSystem(k, [1, 2]).slice(STABLE.length).split('\n').filter((l) => l.trim())) {
+      const n = (lore.includes(line) ? 1 : 0) + (moved.includes(line) ? 1 : 0);
+      assert.strictEqual(n, 1, `line sent ${n} times: ${line.slice(0, 60)}`);
+    }
+    assert.ok(marksIn(r.body).length <= 4, 'never more than 4 breakpoints');
+    assert.ok(textOf(r.body.messages[r.body.messages.length - 1]).endsWith(`User message ${k}: tell me more about day ${k}.`), 'the user\'s own message comes last');
+  }
+  assert.deepStrictEqual(r3.body.system, r2.body.system, 'identical system blocks on the next turn, so they are read from the cache');
+  const shared = r2.body.messages.length - 1;
+  assert.strictEqual(strip(r3.body.messages.slice(0, shared)), strip(r2.body.messages.slice(0, shared)), 'and the history behind them is identical too');
+});
+
+test('a lore entry the frontend stops sending stays in the cached block for now; when much of the block is gone it is rebuilt without it', () => {
+  plan('lore-stale', request(40, loreSystem(40, [1, 2])));
+  const r2 = plan('lore-stale', request(41, loreSystem(41, [1, 2])));
+  const r3 = plan('lore-stale', request(42, loreSystem(42, [1]))); // arc 2 is no longer triggered
+  assert.deepStrictEqual(r3.body.system, r2.body.system, 'the blocks are left as they are, so the history behind them stays cached');
+  assert.ok(marksIn(r3.body).some((m) => m.startsWith('msg[')), 'and the history is still marked');
+  assert.ok(!movedText(r3.body).includes('Arc 1 line 3:'), 'what is still cached is not sent twice');
+
+  // A new entry starts to be sent: it is paid in full until the blocks are rebuilt.
+  const r4 = plan('lore-stale', request(43, loreSystem(43, [1, 3])));
+  assert.deepStrictEqual(r4.body.system, r2.body.system);
+  assert.ok(movedText(r4.body).includes('Arc 3 line 3:'), 'a newly triggered entry goes after the history');
+
+  // Most of the cached text disappears: rebuild now.
+  const r5 = plan('lore-stale', request(44, loreSystem(44, [3], { always: false })));
+  const r6 = plan('lore-stale', request(45, loreSystem(45, [3], { always: false })));
+  for (const r of [r5, r6]) {
+    const sent = cachedLore(r.body) + movedText(r.body);
+    assert.ok(!sent.includes('Always-on lore line') && !sent.includes('Arc 1 line') && !sent.includes('Arc 2 line'), 'text the frontend no longer sends is gone');
+    assert.ok(sent.includes('Arc 3 line 3:') && sent.includes(SCENARIO.trim()), 'what it does send is all there');
+  }
+  assert.ok(cachedLore(r6.body).includes('Arc 3 line 3:'), 'and the entry that kept repeating is now cached');
+});
+
+test('LORE_CACHE=off: all of the changing system text goes after the history', () => {
+  planWith(proxyNoLore, 'nolore', request(40, loreSystem(40, [1])));
+  const r2 = planWith(proxyNoLore, 'nolore', request(41, loreSystem(41, [1])));
+  assert.strictEqual(r2.body.system.length, 1);
+  assert.strictEqual(r2.body.system[0].text, STABLE);
+  assert.ok(movedText(r2.body).includes(loreSystem(41, [1]).slice(STABLE.length).trim()), 'the text is moved as it came');
+});
+
+// ---- going back in the chat ---------------------------------------------------
+test('going back two messages and carrying on: the history before the change is sent unchanged and still marked', () => {
+  const sys = (n) => STABLE + insert(n) + SCENARIO;
+  plan('rewind', request(40, sys(3000)));
+  plan('rewind', request(41, sys(0)));
+  const r3 = plan('rewind', request(42, sys(3000)));
+  // The user deletes their last message and the reply before it, then writes a new one.
+  const chat = chatUpTo(41).slice(0, -2);
+  chat.push({ role: 'user', content: 'A different message 41.' });
+  const r4 = plan('rewind', { model: 'claude-opus-5-5', max_tokens: 500, messages: [{ role: 'system', content: sys(0) }, ...chat.slice(-WINDOW)] });
+  const sent = r4.body.messages;
+  assert.strictEqual(textOf(sent[sent.length - 1]).endsWith('A different message 41.'), true);
+  assert.ok(!JSON.stringify(sent).includes('User message 42') && !JSON.stringify(sent).includes('Bot reply 41'), 'the deleted messages are not sent');
+  const same = sent.length - 1;
+  assert.strictEqual(strip(sent.slice(0, same)), strip(r3.body.messages.slice(0, same)), 'everything before the change is byte-identical to what was sent before');
+  assert.ok(marksIn(r4.body).some((m) => m.startsWith('msg[')), 'and the history is marked, so that part is read from the cache');
+});
+
+test('when the frontend sends far more history than is remembered, the proxy takes it back', () => {
+  const sys = (n) => STABLE + insert(n) + SCENARIO;
+  plan('more', request(40, sys(6000), { window: 12 }));
+  plan('more', request(41, sys(5000), { window: 12 }));
+  const r3 = plan('more', request(42, sys(6000), { window: 12 }));
+  const r4 = plan('more', request(43, sys(0), { window: 40 })); // the lorebook shrank, the frontend sends 40 messages
+  assert.ok(r3.body.messages.length <= 16);
+  assert.ok(r4.body.messages.length >= 26, `sent ${r4.body.messages.length} of 40 messages`);
+  const r5 = plan('more', request(44, sys(6000), { window: 12 }));
+  assert.strictEqual(r5.body.messages.length, r4.body.messages.length + 2, 'and keeps it when the frontend sends less again');
+});
+
+test('guard: history marks stop when the history is written to the cache but hardly ever read back', () => {
+  const sys = (n) => STABLE + insert(n) + SCENARIO;
+  let r;
+  let stoppedAt = 0;
+  for (let k = 40; k < 52; k++) {
+    r = plan('unread', request(k, sys(k % 2 ? 3000 : 0), { window: 60 }));
+    const marked = marksIn(r.body).some((m) => m.startsWith('msg['));
+    if (k >= 48 && !marked && !stoppedAt) stoppedAt = k;
+    // the upstream only ever reads the system prefix back, never the history
+    if (r.info.done) r.info.done({ input_tokens: 2000, cache_read_input_tokens: 300, cache_creation_input_tokens: 6000, output_tokens: 5 });
+  }
+  assert.ok(stoppedAt, 'the history is no longer marked after six marked requests without a history read');
+  assert.ok(marksIn(r.body).includes('system[0]'), 'the system prefix is still marked');
+  assert.strictEqual(r.body.messages.length, request(51, sys(0), { window: 60 }).messages.length - 1 + 1, 'and no history is lost');
+});
+
 test('CACHE=off adds no breakpoints and drops no history', () => {
   const script = `
     const p = require(${JSON.stringify(path.join(__dirname, '..', 'server.js'))});
@@ -333,6 +455,7 @@ test('CACHE=off adds no breakpoints and drops no history', () => {
 (async () => {
   await new Promise((r) => mock.listen(0, '127.0.0.1', r));
   proxySystem = load('system');
+  proxyNoLore = load(undefined, 'off');
   proxy = load();
   await new Promise((r) => proxy.server.listen(0, '127.0.0.1', r));
   let failed = 0;
@@ -342,7 +465,7 @@ test('CACHE=off adds no breakpoints and drops no history', () => {
       console.log(`ok   ${name}`);
     } catch (e) {
       failed++;
-      console.log(`FAIL ${name}\n     ${String(e && e.message).replace(/\n/g, '\n     ')}`);
+      console.log(`FAIL ${name}\n     ${String(e && e.message).slice(0, 1500).replace(/\n/g, '\n     ')}`);
     }
   }
   proxy.server.close();

@@ -61,6 +61,10 @@ const DEBUG_PREFIX = env('DEBUG_PREFIX', 'true').toLowerCase() !== 'false';
 //   system : left in the system prompt, where the frontend put it. The history is
 //            then only cached on turns where the whole system text is unchanged.
 const VOLATILE_PLACEMENT = env('VOLATILE_PLACEMENT', 'end').toLowerCase() === 'system' ? 'system' : 'end';
+// Lorebook text that comes back word for word every turn is sent as a second cached
+// system block instead of at full price (only with VOLATILE_PLACEMENT=end).
+// LORE_CACHE=off sends all of the changing text after the history, as before.
+const LORE_CACHE = env('LORE_CACHE', 'on').toLowerCase() !== 'off';
 const MAX_BODY_BYTES = 64 * 1024 * 1024;
 const VERSION = (() => { try { return require('./package.json').version; } catch { return 'dev'; } })();
 
@@ -293,8 +297,14 @@ async function postWithCompat(body, auth, req, signal) {
 //      the largest history the frontend ever sent, the oldest ANCHOR_DROP of it is
 //      dropped. The end of the history is then marked (the last stable message, or
 //      the last three while the number of re-injected trailing messages is unknown).
-//   5. Guard: three marked requests in a row without a cache read switch marking
-//      off until the prefix matches the previous request again.
+//   5. Repeating lore: stretches of the changing system text that came back word
+//      for word in consecutive requests are sent as a second marked system block,
+//      in front of the history. A stretch is checked against the incoming text on
+//      every request and is left out of that block as soon as it is missing.
+//   6. Guards: three marked requests in a row without a cache read switch marking
+//      off until the prefix matches the previous request again. Separately, history
+//      marks stop for a while when the history is written but rarely read back, and
+//      the lore block is given up for a while when it keeps changing.
 
 const CACHEABLE_TYPES = new Set(['text', 'image', 'document', 'tool_use', 'tool_result']);
 const START_PLACEHOLDER = '[Start of conversation]';
@@ -303,6 +313,18 @@ const GUARD_MISSES = 3;       // marked requests in a row without a cache read b
 const GUARD_MAX_COOLDOWN = 64;
 const MIN_KEPT_MESSAGES = 4;  // an anchor never leaves fewer messages than this
 const TRAILING_SLACK = 3;     // trailing messages the frontend may re-inject or rewrite each turn
+const LORE_MIN_RUN = 800;     // a repeating stretch of lore must be at least this long (chars) to be cached
+const LORE_MIN_TOTAL = 4000;  // and all stretches together at least this long
+const LORE_BUILD_MIN = 20000; // repeating lore worth writing the history to the cache again for
+const LORE_STALE_MAX = 12;    // requests a cached stretch may stay after the frontend stopped sending it
+const LORE_STALE_SHARE = 0.3; // or this share of the cached lore: then the blocks are rebuilt at once
+const LORE_DROP_WINDOW = 10;  // requests
+const LORE_MAX_DROPS = 3;     // this many forced rebuilds within the window: give the lore blocks up for a while
+const LORE_OFF_REQUESTS = 30;
+const ELIDED = '[…]\n';       // stands where cached lore was taken out of the changing text
+const HIST_PROBE = 6;         // history marks are judged over this many marked requests
+const HIST_MIN_HITS = 2;      // fewer reads than this among them: stop marking the history for a while
+const HIST_OFF_REQUESTS = 20; // doubled each time it happens again, up to 160
 
 // Minimum cacheable prefix in tokens, by model-id fragment (first match wins).
 // From the prompt caching docs, "Cache limitations", Dec 2026.
@@ -365,6 +387,9 @@ function normaliseForCaching(body) {
   }
 }
 
+// Messages the translator made out of a system note that came after the chat had
+// started (only used to label them in the [shape] log line).
+const systemNotes = new WeakSet();
 const placeholderMessage = () => ({ role: 'user', content: [{ type: 'text', text: START_PLACEHOLDER }] });
 
 function isPlaceholder(m) {
@@ -536,6 +561,66 @@ function volatileBlock(text) {
   };
 }
 
+// --- repeating lore ----------------------------------------------------------
+// The changing system text is mostly lorebook entries. Many of them come back word
+// for word on every turn, only at a different place. Stretches that did so are
+// sent as cached system blocks; only what is left over goes after the history.
+//
+// Changing a cached block means the history behind it is written to the cache
+// again, which costs more than the block saves. So a stretch the frontend stops
+// sending stays in its block until the history is written again anyway (it drops
+// its oldest part every few turns), or for LORE_STALE_MAX requests at most.
+// Two blocks: `core` holds what has been there since the start and only ever
+// shrinks; `extra` holds what started repeating later and is rebuilt each time.
+
+const splitLines = (s) => s.match(/[^\n]*\n|[^\n]+$/g) || [];
+const charsOf = (lines) => sumOf(lines.map((l) => l.length));
+const blockText = (lines) => lines.map((l) => (l.endsWith('\n') ? l : l + '\n')).join('');
+
+// The lines of `text` that sit in a stretch of at least LORE_MIN_RUN characters
+// in which every line was in the previous request too.
+function repeatingLines(text, linesBefore) {
+  const out = [];
+  let run = [];
+  let len = 0;
+  const flush = () => { if (len >= LORE_MIN_RUN) out.push(...run); run = []; len = 0; };
+  for (const line of splitLines(text)) {
+    if (linesBefore.has(line)) { run.push(line); len += line.length; } else flush();
+  }
+  flush();
+  return out;
+}
+
+// Takes the cached lines out of `text`. Returns the pieces of text that are left,
+// and which cached lines the text no longer has (each line counts as often as it occurs).
+function coverLines(text, cached) {
+  const want = new Map();
+  for (const l of cached) want.set(l, (want.get(l) || 0) + 1);
+  const pieces = [];
+  let cur = '';
+  for (const line of splitLines(text)) {
+    const n = want.get(line);
+    if (n) { want.set(line, n - 1); if (cur) { pieces.push(cur); cur = ''; } } else cur += line;
+  }
+  if (cur) pieces.push(cur);
+  const gone = new Map([...want].filter(([, n]) => n > 0));
+  let missingChars = 0;
+  for (const [l, n] of gone) missingChars += l.length * n;
+  // The cached lines that are still there, in their cached order.
+  const present = (lines) => { const left = new Map(gone); return lines.filter((l) => { const n = left.get(l); if (!n) return true; left.set(l, n - 1); return false; }); };
+  return { pieces: pieces.filter((x) => x.trim().length), missingChars, missing: [...gone.keys()], present };
+}
+
+// The text that is left, with a marker where something was taken out.
+function joinPieces(pieces) {
+  let out = '';
+  pieces.forEach((piece, i) => {
+    if (i > 0) out += (out.endsWith('\n') ? '' : '\n') + ELIDED;
+    out += piece;
+  });
+  return out;
+}
+
 // --- per-API-key memory ----------------------------------------------------
 const MAX_KEYS = 100; // each key remembers one chat's history
 const memory = new Map(); // keyHash -> see getMemory
@@ -546,10 +631,17 @@ function getMemory(keyHash) {
     memory.delete(keyHash); // refresh LRU position
   } else {
     m = {
-      prev: null,       // the previous request: { sysText, sysBlocks, inSigs, sentSigs, at, stableLen, volatile, marked, histMarked }
+      n: 0,             // requests seen
+      prev: null,       // the previous request: { sysText, sysBlocks, inSigs, sentSigs, at, stableLen, lore, marked, histMarked }
       stableRaw: null,  // shortest common system prefix seen between consecutive requests (chars)
       hist: null,       // the history as sent upstream: { msgs, sigs, chars, cap, trimming }
       learnedT: null,   // trailing messages the frontend re-injects every turn
+      lore: null,       // repeating lines of the changing system text: { core, extra, staleSince, flaky }
+      loreDrops: [],    // request numbers at which the lore blocks had to be rebuilt off schedule
+      loreOffUntil: 0,  // no lore block up to this request number
+      histLog: [],      // for the last marked requests: was the history read from the cache
+      histOffUntil: 0,  // no history marks up to this request number
+      histTrips: 0,
       guard: { misses: 0, off: false, trips: 0, cooldown: 1, offCount: 0 },
     };
     if (memory.size >= MAX_KEYS) memory.delete(memory.keys().next().value);
@@ -560,10 +652,30 @@ function getMemory(keyHash) {
 
 // Called with the usage of a finished request. Counts marked requests that read
 // nothing from the cache and switches marking off after GUARD_MISSES in a row.
-function noteCacheResult(mem, usage, tag) {
+//
+// `probe` is set when the history was marked on this request and on the one before:
+// { sysShare, histShare } of the prompt. A history that keeps being written but is
+// rarely read back costs more than not caching it, so its marks then stop for a while.
+function noteCacheResult(mem, usage, tag, probe) {
   if (!usage || usage.input_tokens === undefined) return; // no usage seen (client hung up)
   const g = mem.guard;
-  if ((usage.cache_read_input_tokens || 0) > 0) { g.misses = 0; g.trips = 0; return; }
+  const read = usage.cache_read_input_tokens || 0;
+  if (probe) {
+    const total = read + (usage.cache_creation_input_tokens || 0) + (usage.input_tokens || 0);
+    mem.histLog.push(read >= total * (probe.sysShare + 0.3 * probe.histShare));
+    if (mem.histLog.length > HIST_PROBE) mem.histLog.shift();
+    const hits = mem.histLog.filter(Boolean).length;
+    if (mem.histLog.length >= HIST_PROBE && hits < HIST_MIN_HITS) {
+      const pause = Math.min(160, HIST_OFF_REQUESTS * 2 ** mem.histTrips);
+      mem.histTrips++;
+      mem.histOffUntil = mem.n + pause;
+      mem.histLog = [];
+      console.log(`[cache guard] history marks off for ${pause} messages (key=…${tag || '?'}): the history was read from the cache on ${hits} of the last ${HIST_PROBE} messages, which costs more than not caching it`);
+    } else if (hits >= HIST_PROBE - 1) {
+      mem.histTrips = 0;
+    }
+  }
+  if (read > 0) { g.misses = 0; g.trips = 0; return; }
   g.misses++;
   if (g.misses < GUARD_MISSES) return;
   g.off = true;
@@ -582,6 +694,7 @@ function applyCaching(body, keyHash, tag) {
   normaliseForCaching(body);
 
   const mem = getMemory(keyHash);
+  mem.n++;
   const prev = mem.prev;
   const now = Date.now();
   const cc = cacheControl();
@@ -609,6 +722,8 @@ function applyCaching(body, keyHash, tag) {
     if (!sysSame && common < minChars) {
       // A different bot: nothing in common worth caching. Start over.
       mem.stableRaw = null; mem.hist = null; mem.learnedT = null;
+      mem.lore = null; mem.loreDrops = []; mem.loreOffUntil = 0;
+      mem.histLog = []; mem.histOffUntil = 0; mem.histTrips = 0;
     } else {
       mem.stableRaw = mem.stableRaw === null ? common : Math.min(mem.stableRaw, common);
     }
@@ -621,25 +736,87 @@ function applyCaching(body, keyHash, tag) {
   // The part of the system text after the stable prefix: lorebook, memory, scenario.
   const volatile = stableLen > 0 ? sysText.slice(stableLen) : '';
   const toEnd = VOLATILE_PLACEMENT === 'end' && volatile.trim().length > 0;
+  // 1b. Repeating lore: which cached stretches the frontend still sends.
+  const loreMode = LORE_CACHE && CACHING && toEnd && Boolean(prev) && mem.n > mem.loreOffUntil;
+  const loreBefore = prev && prev.lore ? prev.lore : ['', ''];
+  let lore = loreMode ? mem.lore : null;
+  let loreNote = '';
+  let loreForced = false;
+  let taken = lore ? coverLines(volatile, lore.core.concat(lore.extra)) : null;
+  if (lore) {
+    if (!taken.missingChars) lore.staleSince = 0;
+    else if (!lore.staleSince) lore.staleSince = mem.n;
+    for (const l of taken.missing) if (l.trim().length) lore.flaky.add(l);
+    loreForced = taken.missingChars > 0
+      && (mem.n - lore.staleSince >= LORE_STALE_MAX || taken.missingChars > LORE_STALE_SHARE * charsOf(lore.core.concat(lore.extra)));
+    if (loreForced) {
+      mem.loreDrops = mem.loreDrops.filter((n) => n > mem.n - LORE_DROP_WINDOW).concat(mem.n);
+      loreNote = 'too much of it was no longer sent, so it was rebuilt';
+      if (mem.loreDrops.length >= LORE_MAX_DROPS) {
+        lore = mem.lore = null;
+        taken = null;
+        mem.loreDrops = [];
+        mem.loreOffUntil = mem.n + LORE_OFF_REQUESTS;
+        loreNote = `it was rebuilt ${LORE_MAX_DROPS} times in ${LORE_DROP_WINDOW} messages, so it is not cached for the next ${LORE_OFF_REQUESTS}`;
+      }
+    }
+  }
 
   // 2. The history. It can be read from the cache when everything sent before it
   //    is unchanged: the whole system text, or (with the changing part moved to
   //    the end) just its stable prefix.
   const histMode = CACHING && Boolean(prev) && real.length > 0 && (sysSame || (VOLATILE_PLACEMENT === 'end' && stableLen > 0));
+  const histOff = mem.n <= mem.histOffUntil;
   let hist = mem.hist;
   const rec = hist && real.length ? reconcileHistory(hist, real, infos) : null;
   if (!rec) hist = mem.hist = newHistory(real, infos);
   hist.cap = Math.max(hist.cap, inChars);
+  // Nothing of the history is in the cache if the last request did not mark it
+  // or the cache has expired, so it can be rearranged at no cost.
+  let free = !rec || !prev.histMarked || gapMs >= TTL_MS;
+
+  // 1c. Repeating lore: (re)build the blocks, on a turn where the history is
+  //     written to the cache again anyway, or for the first time once there is
+  //     enough of it to be worth that.
+  if (loreMode && mem.n > mem.loreOffUntil) {
+    const sentBefore = Boolean(lore) && blockText(lore.core) === loreBefore[0] && blockText(lore.extra) === loreBefore[1];
+    const rewriting = free || loreForced || sumOf(hist.chars) > hist.cap || (Boolean(lore) && !sentBefore);
+    if (rewriting || !lore) {
+      const linesBefore = new Set(splitLines(prev.sysText));
+      let next = null;
+      if (lore) {
+        // The core keeps only lines that were there on every request since it was built.
+        const steady = lore.core.filter((l) => !lore.flaky.has(l));
+        const cover = coverLines(volatile, steady);
+        const core = cover.present(steady);
+        const extra = cover.pieces.flatMap((piece) => repeatingLines(piece, linesBefore));
+        // Once more started repeating later than was there from the start, make it one block.
+        next = charsOf(extra) > charsOf(core) ? { core: core.concat(extra), extra: [], staleSince: 0, flaky: new Set() } : { core, extra, staleSince: 0, flaky: lore.flaky };
+      } else {
+        const core = repeatingLines(volatile, linesBefore);
+        if (charsOf(core) >= (rewriting ? LORE_MIN_TOTAL : LORE_BUILD_MIN)) next = { core, extra: [], staleSince: 0, flaky: new Set() };
+      }
+      if (next && charsOf(next.core) + charsOf(next.extra) < LORE_MIN_TOTAL) next = null;
+      if (next || lore) { lore = mem.lore = next; taken = lore ? coverLines(volatile, lore.core.concat(lore.extra)) : null; }
+    }
+  }
+  const loreBlocks = lore ? [blockText(lore.core), blockText(lore.extra)] : ['', ''];
+  const loreRest = lore ? joinPieces(taken.pieces) : volatile;
+  const loreStale = lore ? taken.missingChars : 0;
+  if (loreBlocks[0] !== loreBefore[0] || loreBlocks[1] !== loreBefore[1]) free = true;
+
   // A chat that fits is always sent from its first message. A start that moved
   // means the frontend is trimming.
   if (rec && rec.start !== 0) hist.trimming = true;
   let start = rec ? rec.start : 0;
   let reanchored = false;
   let historyStable = false;
-  if (histMode && ANCHOR_DROP > 0) {
-    // Nothing of the history is in the cache if the last request did not mark it
-    // or the cache has expired, so it can be rearranged at no cost.
-    const free = !rec || !prev.histMarked || gapMs >= TTL_MS;
+  const remember = histMode && ANCHOR_DROP > 0 && !histOff;
+  if (remember) {
+    // The frontend now sends a good deal more history than is remembered (it had
+    // less room when the remembered history was last cut): take it back, although
+    // the history is then written to the cache again.
+    if (start > 0 && sumOf(hist.chars) < (1 - ANCHOR_DROP) * inChars) free = true;
     const first = hist.sigs[0];
     if (free && start > 0) { // older messages the frontend still sends: take them back
       hist.msgs = real.slice(0, start).concat(hist.msgs);
@@ -656,7 +833,9 @@ function applyCaching(body, keyHash, tag) {
       start += cut;
     }
     reanchored = Boolean(rec) && hist.sigs[0] !== first;
-    historyStable = Boolean(rec) && rec.continues;
+    // Also after the user went back a few messages or edited one: what comes
+    // before the change is still in the cache and is read from there.
+    historyStable = Boolean(rec);
   } else {
     // No remembered history in use: follow the incoming list as it is.
     mem.hist = { ...newHistory(real, infos), cap: hist.cap, trimming: hist.trimming };
@@ -684,9 +863,10 @@ function applyCaching(body, keyHash, tag) {
   let dropped = 0;
   let restored = 0;
   let moved = 0;
+  let sentLore = ['', ''];
   let sentHistory = false;
   if (active) {
-    if (histMode && ANCHOR_DROP > 0) {
+    if (remember) {
       const sent = hist.msgs.slice();
       if (sent[0].role !== 'user') sent.unshift(placeholderMessage());
       body.messages = sent;
@@ -702,8 +882,20 @@ function applyCaching(body, keyHash, tag) {
         // Only the stable prefix stays in the system prompt; the rest goes in
         // front of the user's newest message, after the cached history.
         body.system = body.system.slice(0, body.system.findIndex((b) => b.cache_control) + 1);
-        msgs[msgs.length - 1] = { ...last, content: [volatileBlock(volatile), ...last.content] };
-        moved = volatile.length;
+        let rest = volatile;
+        if (loreBlocks[0] || loreBlocks[1]) {
+          loreBlocks.forEach((text, k) => {
+            if (!text) return;
+            body.system.push({ type: 'text', text, cache_control: cc });
+            placed.push(`${k ? 'lore+' : 'lore'}[${text.length} chars]`);
+          });
+          sentLore = loreBlocks;
+          rest = loreRest;
+        }
+        if (rest.trim().length) {
+          msgs[msgs.length - 1] = { ...last, content: [volatileBlock(rest), ...last.content] };
+          moved = rest.length;
+        }
       }
     } else if (!sysOk && sysSame && markLast(body.system, cc)) {
       placed.push('system');
@@ -717,7 +909,7 @@ function applyCaching(body, keyHash, tag) {
   }
   const t = mem.learnedT;
   let histMarked = false;
-  if (active && historyStable) {
+  if (active && historyStable && !histOff) {
     let budget = 4 - placed.length;
     const n = msgs.length;
     const lastMarkable = moved ? n - 2 : n - 1; // the message carrying the moved text changes every turn
@@ -759,41 +951,64 @@ function applyCaching(body, keyHash, tag) {
       }
       const shared = lcpLength(prev.inSigs, inSigs);
       line += ` | history: first ${shared} of ${real.length} messages match the previous request`;
-      if (shared === 0 && real.length) line += rec && rec.start !== 0 ? ' (the start of the chat moved)' : ' (a different chat)';
+      if (shared === 0 && real.length) line += rec ? ' (the start of the chat moved)' : ' (a different chat)';
+      if (rec && !rec.continues) line += ' (an earlier message was changed or removed)';
     }
     line += ` | stable system: ${stableLen} chars`;
     if (volatile.length) {
       line += ` | changing system text: ${volatile.length} chars, ${moved ? 'moved to the end' : 'left in the system prompt'}`;
-      if (prev && typeof prev.volatile === 'string' && prev.volatile.length) {
-        // How much of it repeats from one turn to the next (it is paid in full either way).
-        const before = new Set(prev.volatile.split('\n'));
-        const repeated = sumOf(volatile.split('\n').map((l) => (before.has(l) ? l.length + 1 : 0)));
-        line += ` (${Math.round((100 * Math.min(repeated, volatile.length)) / volatile.length)}% of it in lines also sent last turn, first ${commonPrefixLen(prev.volatile, volatile)} chars identical)`;
+      if (prev) {
+        // How much of it repeats from one turn to the next.
+        const before = new Set(splitLines(prev.sysText));
+        const repeated = sumOf(splitLines(volatile).map((l) => (before.has(l) ? l.length : 0)));
+        line += ` (${Math.round((100 * repeated) / volatile.length)}% of it in lines also sent last turn)`;
       }
+      const loreLen = sentLore[0].length + sentLore[1].length;
+      if (loreLen) {
+        const changed = sentLore[0] !== loreBefore[0] || sentLore[1] !== loreBefore[1];
+        line += ` | repeating lore: ${loreLen} chars cached in the system prompt${changed ? (loreBefore[0] || loreBefore[1] ? ' (rebuilt this turn)' : ' (new)') : ''}${loreStale ? `, ${loreStale} chars of it no longer sent by the frontend` : ''}`;
+      } else if (!LORE_CACHE) line += ' | repeating lore: LORE_CACHE=off';
+      else if (toEnd && mem.n <= mem.loreOffUntil) line += ' | repeating lore: paused';
+      else if (toEnd) line += ' | repeating lore: none found yet';
+      if (loreNote) line += ` (${loreNote})`;
     }
     line += ` | placement: ${VOLATILE_PLACEMENT}`;
     line += ` | anchor index ${start}, dropped ${dropped} of ${real.length} messages${restored ? `, ${restored} older kept from earlier turns` : ''}, re-anchored: ${reanchored ? 'yes' : 'no'}`;
     if (!CACHING) line += ' | CACHE=off';
     else if (g.off) line += ' | cache guard: off';
     else if (prev && !histMode) line += ' | history not cached this turn (system text changed)';
+    else if (histOff) line += ' | history not cached this turn (history marks are paused)';
     else if (prev && !historyStable) line += ' | history not cached this turn (not yet seen unchanged)';
     console.log(`[prefix key=…${tag || '?'}] ${line}`);
+    // The outline of the incoming chat, without any of its text: role, length and
+    // a short fingerprint of the first and last messages, and how the list lines
+    // up with the history the proxy remembers.
+    const shape = (m, i) => `${systemNotes.has(m) ? 's' : m.role === 'assistant' ? 'a' : 'u'}${infos[i].chars}#${infos[i].sig.slice(0, 4)}`;
+    const headN = Math.min(4, real.length);
+    const tailN = Math.min(3, real.length - headN);
+    let outline = real.slice(0, headN).map(shape).join(' ');
+    if (tailN > 0) outline += ` … ${real.slice(-tailN).map((m, k) => shape(m, real.length - tailN + k)).join(' ')}`;
+    const fit = !prev ? 'nothing remembered yet' : rec ? `lines up with the remembered history at ${rec.start}${rec.continues ? '' : ', an earlier message changed'}` : 'does not line up with the remembered history';
+    console.log(`[shape key=…${tag || '?'}] ${real.length} messages: ${outline} | ${fit} | sending ${hist.msgs.length}`);
   }
 
   // Share of the sent prompt that is the marked system prefix, to split the
   // cache read into system and history in the usage line.
   const sentChars = sysText.length + sumOf(msgs.map((m) => JSON.stringify((m && m.content) || null).length)) - moved;
-  const sysShare = placed.length && stableLen > 0 && sentChars > 0 ? stableLen / sentChars : 0;
+  const sysShare = placed.length && stableLen > 0 && sentChars > 0 ? (stableLen + sentLore[0].length + sentLore[1].length) / sentChars : 0;
+  const histShare = sentChars > 0 ? Math.max(0, sentChars - sysText.length - (infos.length ? infos[infos.length - 1].chars : 0)) / sentChars : 0;
+  // Judge the history marks on requests where a read was possible at all.
+  const probe = histMarked && prev && prev.histMarked && gapMs < TTL_MS ? { sysShare, histShare } : null;
 
-  mem.prev = { sysText, sysBlocks, inSigs, sentSigs, at: now, stableLen, volatile, marked: placed.length > 0, histMarked };
+  mem.prev = { sysText, sysBlocks, inSigs, sentSigs, at: now, stableLen, lore: sentLore[0] || sentLore[1] ? sentLore : null, marked: placed.length > 0, histMarked };
 
   if (!CACHING) return { skipped: 'caching switched off (CACHE=off)' };
   if (g.off) return { skipped: 'cache guard is off, no breakpoints' };
   return {
     placed, trailing: t === null ? 'unknown' : t, ttl: CACHE_TTL,
     stableLen, anchorIndex: start, dropped, restored, reanchored, moved, sysShare, ifNoRead,
-    placement: VOLATILE_PLACEMENT,
-    done: placed.length ? (usage) => noteCacheResult(mem, usage, tag) : null,
+    placement: VOLATILE_PLACEMENT, lore: sentLore[0].length + sentLore[1].length,
+    done: placed.length ? (usage) => noteCacheResult(mem, usage, tag, probe) : null,
   };
 }
 
@@ -822,7 +1037,7 @@ function priceFor(model) {
 
 const totals = { requests: 0, cacheRead: 0, cacheWrite: 0, uncached: 0, output: 0, savedUsd: 0, startedAt: new Date().toISOString() };
 
-function recordUsage(model, usage, tag, cacheInfo) {
+function recordUsage(model, usage, tag, cacheInfo, stopReason) {
   if (!usage) return;
   if (cacheInfo && cacheInfo.done) cacheInfo.done(usage);
   const read = usage.cache_read_input_tokens || 0;
@@ -858,12 +1073,13 @@ function recordUsage(model, usage, tag, cacheInfo) {
         const sysRead = cacheInfo.placed.some((p) => p.startsWith('msg[')) ? Math.min(read, Math.round(totalIn * cacheInfo.sysShare)) : read;
         bp += ` | cache read ≈ ${sysRead} system + ${read - sysRead} history`;
       }
+      if (cacheInfo.lore) bp += ` | repeating lore: ${cacheInfo.lore} chars cached`;
       if (cacheInfo.moved) bp += ` | placement=end: ${cacheInfo.moved} chars of changing system text sent after the history`;
       if (cacheInfo.dropped || cacheInfo.restored || cacheInfo.reanchored) bp += ` | history: ${cacheInfo.dropped} older dropped${cacheInfo.restored ? `, ${cacheInfo.restored} kept from earlier turns` : ''}${cacheInfo.reanchored ? ' (re-anchored)' : ''}`;
       if (cacheInfo.placed.length && !read && cacheInfo.ifNoRead) bp += ` | no cache read: ${cacheInfo.ifNoRead}`;
     }
     const cp = cacheInfo && cacheInfo.compat ? ` | compat: ${cacheInfo.compat.join(', ')}` : '';
-    console.log(`[usage key=…${tag}] ${model} | input ${totalIn} = cached ${read} (${pct}%) + newly-cached ${write} + uncached ${fresh} | output ${out}${savedTxt}${bp}${cp}`);
+    console.log(`[usage key=…${tag}] ${model} | input ${totalIn} = cached ${read} (${pct}%) + newly-cached ${write} + uncached ${fresh} | output ${out}${stopReason && stopReason !== 'end_turn' ? ` (stopped: ${stopReason})` : ''}${savedTxt}${bp}${cp}`);
   }
 }
 
@@ -872,6 +1088,7 @@ function makeSseUsageTracker(onEvent) {
   let buffer = '';
   const usage = {};
   let model = null;
+  let stopReason = null;
   return {
     feed(chunk) {
       buffer += chunk;
@@ -885,13 +1102,14 @@ function makeSseUsageTracker(onEvent) {
         if (evt.type === 'message_start' && evt.message) {
           model = evt.message.model || model;
           Object.assign(usage, evt.message.usage || {});
-        } else if (evt.type === 'message_delta' && evt.usage) {
-          Object.assign(usage, evt.usage);
+        } else if (evt.type === 'message_delta') {
+          if (evt.usage) Object.assign(usage, evt.usage);
+          if (evt.delta && evt.delta.stop_reason) stopReason = evt.delta.stop_reason;
         }
         if (onEvent) onEvent(evt);
       }
     },
-    result() { return { usage, model }; },
+    result() { return { usage, model, stopReason }; },
   };
 }
 
@@ -971,7 +1189,7 @@ async function handleNativeMessages(req, res, body, auth) {
     res.writeHead(upstream.status, headers);
     res.end(text);
     if (upstream.ok) {
-      try { const j = JSON.parse(text); recordUsage(j.model || body.model, j.usage, auth.tag, cacheInfo); } catch { /* ignore */ }
+      try { const j = JSON.parse(text); recordUsage(j.model || body.model, j.usage, auth.tag, cacheInfo, j.stop_reason); } catch { /* ignore */ }
     } else if (LOG_REQUESTS) {
       console.log(`[upstream ${upstream.status} key=…${auth.tag}] ${text.slice(0, 300)}`);
     }
@@ -994,7 +1212,7 @@ async function handleNativeMessages(req, res, body, auth) {
   }
   res.end();
   const r = tracker.result();
-  recordUsage(r.model || body.model, r.usage, auth.tag, cacheInfo);
+  recordUsage(r.model || body.model, r.usage, auth.tag, cacheInfo, r.stopReason);
 }
 
 // ----------------------------------------------------------------------------
@@ -1056,7 +1274,9 @@ function openaiToAnthropic(oa) {
     if (!blocks.length) continue;
     if (role === 'system' || role === 'developer') {
       if (!seenChat) { system.push(...blocks.filter((b) => b.type === 'text')); continue; }
-      messages.push({ role: 'user', content: blocks }); // mid-chat system note -> user turn
+      const note = { role: 'user', content: blocks }; // mid-chat system note -> user turn
+      systemNotes.add(note);
+      messages.push(note);
       continue;
     }
     if (role === 'user' || role === 'assistant') {
@@ -1200,7 +1420,7 @@ async function handleChatCompletions(req, res, oaBody, auth) {
     }
     let text = (msg.content || []).filter((b) => b.type === 'text').map((b) => b.text).join('');
     if (!text) text = emptyReplyNote(msg.stop_reason);
-    recordUsage(msg.model || body.model, msg.usage, auth.tag, cacheInfo);
+    recordUsage(msg.model || body.model, msg.usage, auth.tag, cacheInfo, msg.stop_reason);
     return sendJson(req, res, 200, {
       id: msg.id || `chatcmpl-${crypto.randomUUID()}`,
       object: 'chat.completion',
@@ -1270,7 +1490,7 @@ async function handleChatCompletions(req, res, oaBody, auth) {
     res.write('data: [DONE]\n\n');
   }
   res.end();
-  recordUsage(r.model || body.model, r.usage, auth.tag, cacheInfo);
+  recordUsage(r.model || body.model, r.usage, auth.tag, cacheInfo, r.stopReason);
 }
 
 // ----------------------------------------------------------------------------
@@ -1298,6 +1518,7 @@ function healthJson() {
     caching: CACHING ? 'on' : 'off',
     anchorDrop: ANCHOR_DROP,
     volatilePlacement: VOLATILE_PLACEMENT,
+    loreCache: LORE_CACHE,
     effort: EFFORT || 'model default',
     warnings: CONFIG_WARNINGS,
     uptimeSec: Math.floor(process.uptime()),
@@ -1437,7 +1658,7 @@ if (require.main === module) {
     console.log(`  upstream : ${UPSTREAM}`);
     console.log(`  mode     : ${SERVER_KEY_USABLE ? 'server-key — clients send PROXY_KEY, Anthropic key stays on the server' : 'bring-your-own-key — clients send their own sk-ant- key'}`);
     console.log(`  cache TTL: ${CACHE_TTL}`);
-    console.log(`  caching  : ${CACHING ? 'on' : 'OFF (CACHE=off)'} | anchor drop: ${ANCHOR_DROP} | changing system text: ${VOLATILE_PLACEMENT === 'end' ? 'moved to the end (VOLATILE_PLACEMENT=end)' : 'left in place (VOLATILE_PLACEMENT=system)'} | effort: ${EFFORT || 'model default'} | thinking headroom: ${THINKING_HEADROOM} | prefix diagnostics: ${DEBUG_PREFIX ? 'on' : 'off'}`);
+    console.log(`  caching  : ${CACHING ? 'on' : 'OFF (CACHE=off)'} | anchor drop: ${ANCHOR_DROP} | changing system text: ${VOLATILE_PLACEMENT === 'end' ? 'moved to the end (VOLATILE_PLACEMENT=end)' : 'left in place (VOLATILE_PLACEMENT=system)'} | repeating lore: ${LORE_CACHE && VOLATILE_PLACEMENT === 'end' ? 'cached' : 'not cached'} | effort: ${EFFORT || 'model default'} | thinking headroom: ${THINKING_HEADROOM} | prefix diagnostics: ${DEBUG_PREFIX ? 'on' : 'off'}`);
     for (const w of CONFIG_WARNINGS) console.log(`  WARNING  : ${w}`);
   });
 }
