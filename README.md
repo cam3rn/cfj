@@ -112,7 +112,7 @@ Render → your service → **Logs**. Every message prints three lines (`[prefix
 
 ```
 [prefix key=…proxy] system 1 block(s), 162208 chars | messages 22, 38665 chars | system: CHANGED at char 70287 of 162208 (was 162208 chars) | was "…" | now "…" | history: first 0 of 22 messages match the previous request (the start of the chat moved) | stable system: 70287 chars | changing system text: 91921 chars, moved to the end (98% of it in lines also sent last turn) | repeating lore: 76335 chars cached in the system prompt | placement: end | anchor index -9, dropped 0 of 22 messages, 9 older kept from earlier turns, re-anchored: no
-[usage key=…proxy] claude-opus-5-5 | input 73798 = cached 66973 (91%) + newly-cached 1172 + uncached 5653 | output 600 | this turn: $0.0419 instead of $0.2952 | saved so far ≈ $1.39 | breakpoints: system[first 70287 chars], lore[76335 chars], msg[30/31] (trailing=0) | cache read ≈ 50065 system + 16908 history | repeating lore: 76335 chars cached | placement=end: 15590 chars of changing system text sent after the history | history: 0 older dropped, 9 kept from earlier turns | compat: dropped temperature, effort=medium, max_tokens +2048 for thinking
+[usage key=…proxy] claude-opus-5-5 | input 73798 = cached 66973 (91%) + newly-cached 1172 + uncached 5653 | output 600 | this turn: $0.0419 instead of $0.2952 | saved so far ≈ $1.39 | breakpoints: system[first 70287 chars], lore[76335 chars], msg[30/31] (trailing=0) | cache read ≈ 50065 system + 16908 history | repeating lore: 76335 chars cached | placement=end: 15590 chars of changing system text sent after the history | history: 0 older dropped, 9 kept from earlier turns | compat: dropped temperature, effort=medium, max_tokens +4096 for thinking
 ```
 
 The `[usage` line:
@@ -208,7 +208,7 @@ All are environment variables on Render (service → **Environment**).
 | `LORE_CACHE` | `on` | Lorebook text that repeats from turn to turn is sent as cached system blocks (only with `VOLATILE_PLACEMENT=end`). `off`: all of the changing text is sent after the history at full price. |
 | `ANCHOR_DROP` | `0.33` | How much of the remembered history is dropped when it has outgrown JanitorAI's largest history (`0.33` = the oldest third). Smaller keeps more history but re-writes the cache more often; `0` remembers nothing and sends the history as JanitorAI trimmed it, which is then not cached. |
 | `EFFORT` | `medium` | Thinking depth on 5.x models: `low`, `medium`, `high`, `xhigh`, `max`, or empty for the model's default. Thinking tokens are billed as output; `low` is cheaper but gives thinner replies. |
-| `THINKING_HEADROOM` | `2048` | Extra `max_tokens` granted on thinking models so the reply isn't cut off before any text. `0` to disable. |
+| `THINKING_HEADROOM` | `4096` | Extra `max_tokens` granted on thinking models so the reply isn't cut off before any text. `0` to disable. |
 | `DEBUG_PREFIX` | `true` | Print the `[prefix` and `[shape` lines per message (the first includes a short snippet of prompt text). |
 | `DEFAULT_MAX_TOKENS` | `2048` | Used when JanitorAI sends no / zero max tokens. |
 | `PROXY_ADMIN` | – | Shown on the landing page as "hosted by …" (optional). |

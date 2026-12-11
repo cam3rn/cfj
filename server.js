@@ -42,7 +42,7 @@ const PROXY_ADMIN = env('PROXY_ADMIN');
 // Allowed: low | medium | high | xhigh | max | "" (empty = leave the model's own default).
 const EFFORT = (() => { const e = env('EFFORT', 'medium').toLowerCase(); return ['low', 'medium', 'high', 'xhigh', 'max'].includes(e) ? e : ''; })();
 // Extra max_tokens granted on thinking models so the reply isn't cut off before any text appears.
-const THINKING_HEADROOM = Math.max(0, parseInt(env('THINKING_HEADROOM', '2048'), 10) || 0);
+const THINKING_HEADROOM = Math.max(0, parseInt(env('THINKING_HEADROOM', '4096'), 10) || 0);
 // CACHE=off sends requests without cache breakpoints, at the normal input price.
 // Use it while the cache is not hitting, because a cache write costs more than plain input.
 const CACHING = env('CACHE', 'on').toLowerCase() !== 'off';
