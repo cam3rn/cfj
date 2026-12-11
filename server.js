@@ -313,7 +313,6 @@ const GUARD_MISSES = 3;       // marked requests in a row without a cache read b
 const GUARD_MAX_COOLDOWN = 64;
 const MIN_KEPT_MESSAGES = 4;  // an anchor never leaves fewer messages than this
 const TRAILING_SLACK = 3;     // trailing messages the frontend may re-inject or rewrite each turn
-const HEAD_SLACK = 2;         // leading incoming messages that may differ from the remembered ones (pinned or rewritten by the frontend)
 const LORE_MIN_RUN = 800;     // a repeating stretch of lore must be at least this long (chars) to be cached
 const LORE_MIN_TOTAL = 4000;  // and all stretches together at least this long
 const LORE_BUILD_MIN = 20000; // repeating lore worth writing the history to the cache again for
@@ -388,6 +387,9 @@ function normaliseForCaching(body) {
   }
 }
 
+// Messages the translator made out of a system note that came after the chat had
+// started (only used to label them in the [shape] log line).
+const systemNotes = new WeakSet();
 const placeholderMessage = () => ({ role: 'user', content: [{ type: 'text', text: START_PLACEHOLDER }] });
 
 function isPlaceholder(m) {
@@ -501,40 +503,21 @@ function newHistory(msgs, infos) {
   return { msgs: msgs.slice(), sigs: infos.map((i) => i.sig), chars, cap: sumOf(chars), trimming: false };
 }
 
-// Where the incoming list lines up with the remembered one: the offset d for
-// which the most messages satisfy remembered[j + d] === incoming[j]. null = no overlap.
-function bestOffset(histSigs, sigs) {
-  const pos = new Map();
-  histSigs.forEach((x, i) => { const l = pos.get(x); if (l) l.push(i); else pos.set(x, [i]); });
-  const votes = new Map();
-  sigs.forEach((x, j) => { for (const i of pos.get(x) || []) votes.set(i - j, (votes.get(i - j) || 0) + 1); });
-  let best = null;
-  let bestVotes = 0;
-  for (const [d, v] of votes) {
-    if (v > bestVotes || (v === bestVotes && Math.abs(d) < Math.abs(best))) { best = d; bestVotes = v; }
-  }
-  return bestVotes >= Math.min(2, histSigs.length, sigs.length) ? best : null;
-}
-
 // Brings the remembered history up to date with the incoming list: keeps what was
 // remembered up to the first message that differs, then follows the incoming list.
 // Returns null if the two do not overlap (another chat), otherwise
 //   start     : index in the incoming list of the first remembered message
 //               (negative = that many remembered messages are older than the list)
 //   continues : the old messages are all still there, apart from a few at the very end
-//   head      : leading incoming messages that differ from the remembered ones and were
-//               left out in favour of the remembered ones
 function reconcileHistory(hist, msgs, infos) {
   const sigs = infos.map((i) => i.sig);
-  const d = bestOffset(hist.sigs, sigs);
-  if (d === null) return null;
-  // When the list starts later than the remembered history, its first message or
-  // two may be something the frontend pins or rewrites there. Skip those.
-  let head = 0;
-  if (d > 0) {
-    while (head < HEAD_SLACK && head < sigs.length && head + d < hist.sigs.length && hist.sigs[head + d] !== sigs[head]) head++;
+  let d = findRun(hist.sigs, sigs.slice(0, 2));
+  if (d < 0) {
+    const k = findRun(sigs, hist.sigs.slice(0, 2));
+    if (k < 0) return null;
+    d = -k;
   }
-  let i = Math.max(0, d) + head;
+  let i = Math.max(0, d);
   while (i < hist.sigs.length && i - d < sigs.length && hist.sigs[i] === sigs[i - d]) i++;
   // Remembered messages older than the incoming list are only sent again when the
   // list plainly belongs to the same chat: it agrees with what is remembered on
@@ -544,7 +527,7 @@ function reconcileHistory(hist, msgs, infos) {
   hist.msgs = hist.msgs.slice(0, i).concat(msgs.slice(i - d));
   hist.sigs = hist.sigs.slice(0, i).concat(sigs.slice(i - d));
   hist.chars = hist.chars.slice(0, i).concat(infos.slice(i - d).map((x) => x.chars));
-  return { start: -d, continues, head };
+  return { start: -d, continues };
 }
 
 // Index to cut the remembered history at so that about `keepChars` remain,
@@ -828,7 +811,12 @@ function applyCaching(body, keyHash, tag) {
   let start = rec ? rec.start : 0;
   let reanchored = false;
   let historyStable = false;
-  if (histMode && ANCHOR_DROP > 0) {
+  const remember = histMode && ANCHOR_DROP > 0 && !histOff;
+  if (remember) {
+    // The frontend now sends a good deal more history than is remembered (it had
+    // less room when the remembered history was last cut): take it back, although
+    // the history is then written to the cache again.
+    if (start > 0 && sumOf(hist.chars) < (1 - ANCHOR_DROP) * inChars) free = true;
     const first = hist.sigs[0];
     if (free && start > 0) { // older messages the frontend still sends: take them back
       hist.msgs = real.slice(0, start).concat(hist.msgs);
@@ -845,7 +833,9 @@ function applyCaching(body, keyHash, tag) {
       start += cut;
     }
     reanchored = Boolean(rec) && hist.sigs[0] !== first;
-    historyStable = Boolean(rec) && rec.continues;
+    // Also after the user went back a few messages or edited one: what comes
+    // before the change is still in the cache and is read from there.
+    historyStable = Boolean(rec);
   } else {
     // No remembered history in use: follow the incoming list as it is.
     mem.hist = { ...newHistory(real, infos), cap: hist.cap, trimming: hist.trimming };
@@ -876,7 +866,7 @@ function applyCaching(body, keyHash, tag) {
   let sentLore = ['', ''];
   let sentHistory = false;
   if (active) {
-    if (histMode && ANCHOR_DROP > 0) {
+    if (remember) {
       const sent = hist.msgs.slice();
       if (sent[0].role !== 'user') sent.unshift(placeholderMessage());
       body.messages = sent;
@@ -961,7 +951,8 @@ function applyCaching(body, keyHash, tag) {
       }
       const shared = lcpLength(prev.inSigs, inSigs);
       line += ` | history: first ${shared} of ${real.length} messages match the previous request`;
-      if (shared === 0 && real.length) line += rec && rec.start !== 0 ? ' (the start of the chat moved)' : ' (a different chat)';
+      if (shared === 0 && real.length) line += rec ? ' (the start of the chat moved)' : ' (a different chat)';
+      if (rec && !rec.continues) line += ' (an earlier message was changed or removed)';
     }
     line += ` | stable system: ${stableLen} chars`;
     if (volatile.length) {
@@ -992,12 +983,12 @@ function applyCaching(body, keyHash, tag) {
     // The outline of the incoming chat, without any of its text: role, length and
     // a short fingerprint of the first and last messages, and how the list lines
     // up with the history the proxy remembers.
-    const shape = (m, i) => `${m.role === 'assistant' ? 'a' : 'u'}${infos[i].chars}#${infos[i].sig.slice(0, 4)}`;
+    const shape = (m, i) => `${systemNotes.has(m) ? 's' : m.role === 'assistant' ? 'a' : 'u'}${infos[i].chars}#${infos[i].sig.slice(0, 4)}`;
     const headN = Math.min(4, real.length);
     const tailN = Math.min(3, real.length - headN);
     let outline = real.slice(0, headN).map(shape).join(' ');
     if (tailN > 0) outline += ` … ${real.slice(-tailN).map((m, k) => shape(m, real.length - tailN + k)).join(' ')}`;
-    const fit = !prev ? 'nothing remembered yet' : rec ? `lines up with the remembered history at ${rec.start}${rec.head ? `, its first ${rec.head} differ` : ''}${rec.continues ? '' : ', an earlier message changed'}` : 'does not line up with the remembered history';
+    const fit = !prev ? 'nothing remembered yet' : rec ? `lines up with the remembered history at ${rec.start}${rec.continues ? '' : ', an earlier message changed'}` : 'does not line up with the remembered history';
     console.log(`[shape key=…${tag || '?'}] ${real.length} messages: ${outline} | ${fit} | sending ${hist.msgs.length}`);
   }
 
@@ -1046,7 +1037,7 @@ function priceFor(model) {
 
 const totals = { requests: 0, cacheRead: 0, cacheWrite: 0, uncached: 0, output: 0, savedUsd: 0, startedAt: new Date().toISOString() };
 
-function recordUsage(model, usage, tag, cacheInfo) {
+function recordUsage(model, usage, tag, cacheInfo, stopReason) {
   if (!usage) return;
   if (cacheInfo && cacheInfo.done) cacheInfo.done(usage);
   const read = usage.cache_read_input_tokens || 0;
@@ -1088,7 +1079,7 @@ function recordUsage(model, usage, tag, cacheInfo) {
       if (cacheInfo.placed.length && !read && cacheInfo.ifNoRead) bp += ` | no cache read: ${cacheInfo.ifNoRead}`;
     }
     const cp = cacheInfo && cacheInfo.compat ? ` | compat: ${cacheInfo.compat.join(', ')}` : '';
-    console.log(`[usage key=…${tag}] ${model} | input ${totalIn} = cached ${read} (${pct}%) + newly-cached ${write} + uncached ${fresh} | output ${out}${savedTxt}${bp}${cp}`);
+    console.log(`[usage key=…${tag}] ${model} | input ${totalIn} = cached ${read} (${pct}%) + newly-cached ${write} + uncached ${fresh} | output ${out}${stopReason && stopReason !== 'end_turn' ? ` (stopped: ${stopReason})` : ''}${savedTxt}${bp}${cp}`);
   }
 }
 
@@ -1097,6 +1088,7 @@ function makeSseUsageTracker(onEvent) {
   let buffer = '';
   const usage = {};
   let model = null;
+  let stopReason = null;
   return {
     feed(chunk) {
       buffer += chunk;
@@ -1110,13 +1102,14 @@ function makeSseUsageTracker(onEvent) {
         if (evt.type === 'message_start' && evt.message) {
           model = evt.message.model || model;
           Object.assign(usage, evt.message.usage || {});
-        } else if (evt.type === 'message_delta' && evt.usage) {
-          Object.assign(usage, evt.usage);
+        } else if (evt.type === 'message_delta') {
+          if (evt.usage) Object.assign(usage, evt.usage);
+          if (evt.delta && evt.delta.stop_reason) stopReason = evt.delta.stop_reason;
         }
         if (onEvent) onEvent(evt);
       }
     },
-    result() { return { usage, model }; },
+    result() { return { usage, model, stopReason }; },
   };
 }
 
@@ -1196,7 +1189,7 @@ async function handleNativeMessages(req, res, body, auth) {
     res.writeHead(upstream.status, headers);
     res.end(text);
     if (upstream.ok) {
-      try { const j = JSON.parse(text); recordUsage(j.model || body.model, j.usage, auth.tag, cacheInfo); } catch { /* ignore */ }
+      try { const j = JSON.parse(text); recordUsage(j.model || body.model, j.usage, auth.tag, cacheInfo, j.stop_reason); } catch { /* ignore */ }
     } else if (LOG_REQUESTS) {
       console.log(`[upstream ${upstream.status} key=…${auth.tag}] ${text.slice(0, 300)}`);
     }
@@ -1219,7 +1212,7 @@ async function handleNativeMessages(req, res, body, auth) {
   }
   res.end();
   const r = tracker.result();
-  recordUsage(r.model || body.model, r.usage, auth.tag, cacheInfo);
+  recordUsage(r.model || body.model, r.usage, auth.tag, cacheInfo, r.stopReason);
 }
 
 // ----------------------------------------------------------------------------
@@ -1281,7 +1274,9 @@ function openaiToAnthropic(oa) {
     if (!blocks.length) continue;
     if (role === 'system' || role === 'developer') {
       if (!seenChat) { system.push(...blocks.filter((b) => b.type === 'text')); continue; }
-      messages.push({ role: 'user', content: blocks }); // mid-chat system note -> user turn
+      const note = { role: 'user', content: blocks }; // mid-chat system note -> user turn
+      systemNotes.add(note);
+      messages.push(note);
       continue;
     }
     if (role === 'user' || role === 'assistant') {
@@ -1425,7 +1420,7 @@ async function handleChatCompletions(req, res, oaBody, auth) {
     }
     let text = (msg.content || []).filter((b) => b.type === 'text').map((b) => b.text).join('');
     if (!text) text = emptyReplyNote(msg.stop_reason);
-    recordUsage(msg.model || body.model, msg.usage, auth.tag, cacheInfo);
+    recordUsage(msg.model || body.model, msg.usage, auth.tag, cacheInfo, msg.stop_reason);
     return sendJson(req, res, 200, {
       id: msg.id || `chatcmpl-${crypto.randomUUID()}`,
       object: 'chat.completion',
@@ -1495,7 +1490,7 @@ async function handleChatCompletions(req, res, oaBody, auth) {
     res.write('data: [DONE]\n\n');
   }
   res.end();
-  recordUsage(r.model || body.model, r.usage, auth.tag, cacheInfo);
+  recordUsage(r.model || body.model, r.usage, auth.tag, cacheInfo, r.stopReason);
 }
 
 // ----------------------------------------------------------------------------
