@@ -56,6 +56,7 @@ const marksIn = (body) => {
 };
 const strip = (messages) => JSON.stringify(messages, (key, value) => (key === 'cache_control' ? undefined : value));
 const systemText = (body) => body.system.map((b) => b.text).join('');
+const END = { type: 'text', text: require('../server.js').SYSTEM_END };
 
 const tests = [];
 const test = (name, fn) => tests.push([name, fn]);
@@ -117,8 +118,9 @@ test('changing system text is moved to the end: identical system block and ident
   assert.strictEqual(systemText(r1.body), sys(6800), 'and is sent as it came');
 
   for (const [r, n] of [[r2, 0], [r3, 5200]]) {
-    assert.strictEqual(r.body.system.length, 1, 'the system prompt is only the stable prefix');
+    assert.strictEqual(r.body.system.length, 2, 'the system prompt is only the stable prefix and the closing block');
     assert.strictEqual(r.body.system[0].text, STABLE);
+    assert.deepStrictEqual(r.body.system[1], END, 'the closing block is always the same and is not marked');
     assert.ok(r.body.system[0].cache_control, 'and it is marked');
     const last = r.body.messages[r.body.messages.length - 1];
     assert.strictEqual(last.role, 'user');
@@ -149,7 +151,7 @@ test('changing system text and a history window that jumps around: the history s
     const r = plan('jumpy', request(k, STABLE + insert(lore[i]) + SCENARIO, { window: windows[i] }));
     assert.ok(marksIn(r.body).length <= 4);
     assert.strictEqual(r.body.messages[0].role, 'user');
-    if (k > 40) assert.deepStrictEqual(r.body.system, [{ type: 'text', text: STABLE, cache_control: { type: 'ephemeral' } }]);
+    if (k > 40) assert.deepStrictEqual(r.body.system, [{ type: 'text', text: STABLE, cache_control: { type: 'ephemeral' } }, END]);
     if (k > 41) assert.ok(r.body.messages.length >= 18, `turn ${k} sent ${r.body.messages.length} messages`);
     if (r.info.reanchored) moves++;
     else if (k > 41) {
@@ -215,7 +217,7 @@ test('unchanged system, trimmed history: the anchored history of request 2 reapp
   assert.ok(Math.abs(r2.info.dropped - WINDOW * 0.33) <= 2, `drops about a third (dropped ${r2.info.dropped} of ${WINDOW})`);
   assert.strictEqual(r2.body.messages[0].role, 'user', 'first message sent is a user message');
   assert.deepStrictEqual(marksIn(r2.body).slice(0, 1), ['system[0]']);
-  assert.strictEqual(r2.body.system.length, 1, 'an unchanged system text stays one block');
+  assert.deepStrictEqual(r2.body.system.slice(1), [END], 'an unchanged system text stays one block, followed by the closing block');
   assert.ok(marksIn(r2.body).includes(`msg[${r2.body.messages.length - 1}]`), 'the end of the history is marked');
   assert.ok(marksIn(r2.body).length <= 4);
 
@@ -324,8 +326,10 @@ const ARC = (i) => `Arc: **Season ${i}**\n` + loreLines(`Arc ${i}`, 12);
 const RULES = '{{user}} is your roleplay partner.\n' + loreLines('Rule', 8);
 const memoryBlock = (k) => `[[MEMORY_START]]\nStory so far: what happened up to turn ${k}, told differently each time (${k * 7919}).\n[[MEMORY_END]]\n`;
 const loreSystem = (k, arcs, { always = true } = {}) => STABLE + (k % 2 ? memoryBlock(k) : '') + SCENARIO + (always ? ALWAYS : '') + arcs.map(ARC).join('') + RULES + (k % 2 ? '' : memoryBlock(k));
-const cachedLore = (body) => body.system.slice(1).map((b) => b.text).join('');
-const movedText = (body) => { const first = body.messages[body.messages.length - 1].content[0].text; return first.startsWith('[Additional context') ? first : ''; };
+const cachedLore = (body) => body.system.slice(1, -1).map((b) => b.text).join('');
+const blockOf = (message, start) => { const b = message.content.find((x) => x.text.startsWith(start)); return b ? b.text : ''; };
+const movedText = (body) => blockOf(body.messages[body.messages.length - 1], '[Additional context');
+const attachedText = (message) => blockOf(message, '[Context from the bot');
 
 test('lorebook text that repeats is sent as a cached system block, only what changed goes after the history, nothing is lost', () => {
   const r1 = plan('lore', request(40, loreSystem(40, [1, 2])));
@@ -336,12 +340,14 @@ test('lorebook text that repeats is sent as a cached system block, only what cha
 
   for (const [r, k] of [[r2, 41], [r3, 42]]) {
     assert.strictEqual(r.body.system[0].text, STABLE, 'the first block is still the stable definition');
-    assert.ok(r.body.system.length >= 2 && r.body.system.every((b) => b.cache_control), 'the repeating lore follows as marked system blocks');
+    assert.strictEqual(r.body.system.length, 3, 'stable definition, repeating lore, closing block');
+    assert.deepStrictEqual(marksIn(r.body).slice(0, 2), ['system[0]', 'system[1]'], 'the repeating lore follows as a marked system block');
+    assert.deepStrictEqual(r.body.system[2], END);
     const lore = cachedLore(r.body);
     for (const part of [SCENARIO, ALWAYS, ARC(1), ARC(2), RULES]) assert.ok(lore.includes(part), 'the repeating text is in the cached block');
     assert.ok(!lore.includes('Story so far'), 'the memory block, which changes every turn, is not');
     const moved = movedText(r.body);
-    assert.ok(moved.includes(`what happened up to turn ${k},`), 'this turn\'s memory block is sent in front of the user\'s message');
+    assert.ok(moved.includes(memoryBlock(k)), 'this turn\'s memory block is sent in front of the user\'s message, with its opening and closing line');
     assert.ok(!moved.includes('Always-on lore line 3:') && !moved.includes('Arc 1 line 3:'), 'and the cached text is not sent a second time');
     // every line of the changing system text is sent exactly once
     for (const line of loreSystem(k, [1, 2]).slice(STABLE.length).split('\n').filter((l) => l.trim())) {
@@ -383,9 +389,118 @@ test('a lore entry the frontend stops sending stays in the cached block for now;
 test('LORE_CACHE=off: all of the changing system text goes after the history', () => {
   planWith(proxyNoLore, 'nolore', request(40, loreSystem(40, [1])));
   const r2 = planWith(proxyNoLore, 'nolore', request(41, loreSystem(41, [1])));
-  assert.strictEqual(r2.body.system.length, 1);
-  assert.strictEqual(r2.body.system[0].text, STABLE);
+  assert.deepStrictEqual(r2.body.system.map((b) => b.text), [STABLE, END.text]);
   assert.ok(movedText(r2.body).includes(loreSystem(41, [1]).slice(STABLE.length).trim()), 'the text is moved as it came');
+});
+
+test('a lore entry that starts repeating mid-chat is cached with the history: it stays in front of the message it first came with', () => {
+  const send = (k, arcs) => plan('lore-att', request(k, loreSystem(k, arcs), { window: 1000 }));
+  send(40, [1]);
+  const r2 = send(41, [1]);
+  const r3 = send(42, [1, 3]); // arc 3 is triggered for the first time
+  const r4 = send(43, [1, 3]); // and again: it repeats
+  const r5 = send(44, [1, 3]);
+  const r6 = send(45, [1]);    // no longer triggered
+
+  assert.ok(movedText(r3.body).includes('Arc 3 line 3:'), 'the first time, the entry is sent at full price in front of the newest message');
+  for (const r of [r3, r4, r5, r6]) assert.deepStrictEqual(r.body.system, r2.body.system, 'the system blocks are never touched, so the history behind them stays cached');
+
+  const at = r4.body.messages.length - 1;
+  const last = r4.body.messages[at];
+  assert.ok(attachedText(last).includes(ARC(3)), 'the second time, it is put in front of the newest message to stay');
+  assert.ok(last.content[0].cache_control && marksIn(r4.body).length === 3, 'and marked, so it is written to the cache with the history');
+  assert.ok(!movedText(r4.body).includes('Arc 3 line'), 'it is not sent a second time');
+  assert.ok(movedText(r4.body).includes(memoryBlock(43)), 'what changes every turn still follows it');
+  assert.ok(textOf(last).endsWith('User message 43: tell me more about day 43.'), 'and the user\'s own message comes last');
+
+  for (const [r, k] of [[r5, 44], [r6, 45]]) {
+    assert.strictEqual(r.body.messages[at].content.length, 2, 'afterwards that message is the kept lore and the user\'s text');
+    assert.strictEqual(attachedText(r.body.messages[at]), attachedText(last), 'the lore is still in front of the message it came with, unchanged');
+    assert.strictEqual(strip(r.body.messages.slice(0, at)), strip(r4.body.messages.slice(0, at)), 'and the history before it is byte-identical');
+    const newest = r.body.messages[r.body.messages.length - 1];
+    assert.ok(!attachedText(newest) && !movedText(r.body).includes('Arc 3 line'), `turn ${k}: nothing of it is sent again`);
+    assert.ok(marksIn(r.body).some((m) => m.startsWith('msg[')), 'the history is marked');
+  }
+});
+
+test('when the history is written to the cache again, lore kept with the history moves into a new system block behind the old one', () => {
+  const send = (k, arcs) => plan('lore-fold', request(k, loreSystem(k, arcs)));
+  send(40, [1]);
+  const r2 = send(41, [1]);
+  let attached = false;
+  let folded = null;
+  for (let k = 42; k < 60 && !folded; k++) {
+    const r = send(k, [1, 3]);
+    const carrying = r.body.messages.filter((m) => attachedText(m)).length;
+    if (carrying) attached = true;
+    assert.ok(carrying <= 1);
+    if (attached && r.info.reanchored) folded = r;
+    else if (attached) assert.deepStrictEqual(r.body.system, r2.body.system, `turn ${k}: no change to the system blocks between re-anchors`);
+  }
+  assert.ok(attached, 'the new entry was first kept with the history');
+  assert.ok(folded, 'then the history dropped its oldest part');
+  assert.strictEqual(folded.body.system.length, 4, 'stable definition, first lore block, new lore block, closing block');
+  assert.strictEqual(folded.body.system[1].text, r2.body.system[1].text, 'the first lore block is unchanged, so it is still read from the cache');
+  assert.ok(folded.body.system[2].text.includes(ARC(3)), 'the entry is now in a system block');
+  assert.deepStrictEqual(marksIn(folded.body).slice(0, 2), ['system[0]', 'system[2]'], 'only the last lore block carries a mark');
+  assert.ok(!folded.body.messages.some((m) => attachedText(m)), 'and no longer in the history');
+  assert.ok(marksIn(folded.body).length <= 4);
+});
+
+test('lore blocks are not rebuilt while history marks are paused, even when an entry comes and goes', () => {
+  let r;
+  let paused = 0;
+  let changes = 0;
+  let before = null;
+  for (let k = 40; k < 58; k++) {
+    r = plan('lore-paused', request(k, loreSystem(k, k % 2 ? [1, 2] : [1]), { window: 60 }));
+    const marked = marksIn(r.body).some((m) => m.startsWith('msg['));
+    if (k >= 48 && !marked) {
+      paused++;
+      if (before && JSON.stringify(r.body.system) !== JSON.stringify(before)) {
+        changes++;
+        assert.strictEqual(strip(r.body.system.slice(0, before.length - 1)), strip(before.slice(0, -1)), `turn ${k}: the blocks that were there are unchanged, one was added behind them`);
+      }
+      before = r.body.system;
+    }
+    // the upstream only ever reads the system prefix back, never the history
+    if (r.info.done) r.info.done({ input_tokens: 2000, cache_read_input_tokens: 300, cache_creation_input_tokens: 6000, output_tokens: 5 });
+  }
+  assert.ok(paused >= 4, 'history marks were paused');
+  assert.ok(changes <= 1, `the entry that comes and goes is added once, then the blocks stay as they are (${changes} changes in ${paused} turns)`);
+  assert.ok(cachedLore(r.body).includes('Always-on lore line 3:'));
+});
+
+// ---- the frontend's filler message --------------------------------------------
+// JanitorAI puts a user message of one full stop in front of a trimmed chat that
+// would otherwise start with a bot reply.
+function janitorRequest(k, system, window) {
+  const chat = chatUpTo(k).slice(-window);
+  if (chat[0].role === 'assistant') chat.unshift({ role: 'user', content: '.' });
+  return { model: 'claude-opus-5-5', max_tokens: 500, messages: [{ role: 'system', content: system }, ...chat] };
+}
+
+test('the frontend\'s filler message in front of a trimmed chat: the remembered history still lines up and is only added to', () => {
+  const sys = (n) => STABLE + insert(n) + SCENARIO;
+  const windows = [30, 29, 24, 27, 30, 23, 28, 25]; // even: starts with a bot reply (filler in front), odd: with a user message
+  let prev = null;
+  let moves = 0;
+  for (let k = 40; k < 70; k++) {
+    const r = plan('filler', janitorRequest(k, sys(k % 3 ? 4000 + k : 0), windows[(k - 40) % windows.length]));
+    if (k > 40) {
+      assert.ok(!r.body.messages.some((m) => textOf(m) === '.'), `turn ${k}: the filler is not sent`);
+      assert.strictEqual(r.body.messages[0].role, 'user');
+      assert.ok(r.body.messages.length >= 16, `turn ${k} sent ${r.body.messages.length} messages`);
+    }
+    if (r.info.reanchored) moves++;
+    else if (k > 41) {
+      const shared = prev.body.messages.length - 1;
+      assert.strictEqual(strip(r.body.messages.slice(0, shared)), strip(prev.body.messages.slice(0, shared)), `turn ${k} only adds to the end`);
+      assert.ok(marksIn(r.body).some((m) => m.startsWith('msg[')), `turn ${k} marks the history`);
+    }
+    prev = r;
+  }
+  assert.ok(moves >= 2 && moves <= 8, `re-anchors every few turns, not every turn (${moves} moves in 30 turns)`);
 });
 
 // ---- going back in the chat ---------------------------------------------------

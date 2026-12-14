@@ -111,8 +111,8 @@ The proxy's landing page shows these with your real URL filled in.
 Render → your service → **Logs**. Every message prints three lines (`[prefix`, `[shape`, `[usage`). The two that matter:
 
 ```
-[prefix key=…proxy] system 1 block(s), 162208 chars | messages 22, 38665 chars | system: CHANGED at char 70287 of 162208 (was 162208 chars) | was "…" | now "…" | history: first 0 of 22 messages match the previous request (the start of the chat moved) | stable system: 70287 chars | changing system text: 91921 chars, moved to the end (98% of it in lines also sent last turn) | repeating lore: 76335 chars cached in the system prompt | placement: end | anchor index -9, dropped 0 of 22 messages, 9 older kept from earlier turns, re-anchored: no
-[usage key=…proxy] claude-opus-5-5 | input 73798 = cached 66973 (91%) + newly-cached 1172 + uncached 5653 | output 600 | this turn: $0.0419 instead of $0.2952 | saved so far ≈ $1.39 | breakpoints: system[first 70287 chars], lore[76335 chars], msg[30/31] (trailing=0) | cache read ≈ 50065 system + 16908 history | repeating lore: 76335 chars cached | placement=end: 15590 chars of changing system text sent after the history | history: 0 older dropped, 9 kept from earlier turns | compat: dropped temperature, effort=medium, max_tokens +4096 for thinking
+[prefix key=…proxy] system 1 block(s), 162208 chars | messages 22, 38665 chars | 2 min since the previous message | system: CHANGED at char 70287 of 162208 (was 162208 chars) | was "…" | now "…" | history: first 0 of 22 messages match the previous request (the start of the chat moved) | stable system: 70287 chars | changing system text: 91921 chars, 2630 of them sent in front of the newest message at full price (98% of it in lines also sent last turn) | repeating lore: 76335 chars cached in the system prompt, 9210 chars cached with the history (3740 new this turn) | placement: end | anchor index -9, dropped 0 of 22 messages, 9 older kept from earlier turns, re-anchored: no
+[usage key=…proxy] claude-opus-5-5 | input 73798 = cached 66973 (91%) + newly-cached 1172 + uncached 5653 | output 600 | this turn: $0.0419 instead of $0.2952 | saved so far ≈ $1.39 | breakpoints: system[first 70287 chars], lore[76335 chars], msg[31/31] lore (trailing=0) | cache read ≈ 50065 system + 16908 history | repeating lore: 85545 chars cached | placement=end: 2630 chars of changing system text sent after the history | history: 0 older dropped, 9 kept from earlier turns | compat: dropped temperature, effort=medium, max_tokens +4096 for thinking
 ```
 
 The `[usage` line:
@@ -125,7 +125,7 @@ The `[usage` line:
 * **breakpoints**: what was marked. `none (nothing has proven stable yet)` on the first message
   after a restart is normal.
 * **cache read ≈ … system + … history**: an estimate of how the cached tokens split (cached lore counts as system).
-* **repeating lore: N chars cached**: how much lorebook text was sent as a cached system block.
+* **repeating lore: N chars cached**: how much lorebook text was sent from the cache (in system blocks, or kept with the history).
 * **trailing=N**: how many re-injected trailing blocks (jailbreak / custom prompt) the proxy
   detected and is keeping *outside* the cached prefix.
 * **no cache read: …**: shown when a marked request read nothing, with the reason (first write,
@@ -133,8 +133,9 @@ The `[usage` line:
 * **compat**: what was adjusted for the model.
 
 The `[prefix` line says what changed since the previous request, which is what decides whether the
-cache can hit: where the system text changed, how much of it is treated as stable, how much changing
-text there is and how much of that repeats from turn to turn, and where the history sent to Anthropic
+cache can hit: how long ago the previous message was (a pause longer than `CACHE_TTL` means the
+cache had expired), where the system text changed, how much of it is treated as stable, how much
+changing text there is, how much of that is cached and how much is paid in full, and where the history sent to Anthropic
 starts (`anchor index`, `dropped`, `kept from earlier turns`, `re-anchored`). It contains a short
 snippet of prompt text. The `[shape` line is the outline of the incoming chat without any of its
 text (role, length and a fingerprint of the first and last messages). `DEBUG_PREFIX=false` silences both.
@@ -169,20 +170,33 @@ as possible stays stable:
    enough not to be trimmed loses nothing. Deleted or edited messages are followed: the proxy never
    sends a message again that the chat no longer contains.
 5. **Repeating lore** (`LORE_CACHE=on`, the default). Most lorebook text comes back word for word
-   on the next turn, only at a different place. Lines that were also in the previous request (in
-   stretches of at least 800 characters) are sent as one or two marked system blocks in front of the
-   history and read from the cache; only the lines that are new this turn go in front of your
-   message, with `[…]` where cached text was taken out. Changing those blocks means the history
-   behind them is written to the cache again, so they are only rebuilt on a turn where that
-   happens anyway (the history drops its oldest part every few turns), when more than 30% of the
-   cached lore is no longer sent, or after 12 messages at the latest. Until then a lorebook entry
-   JanitorAI has stopped sending stays in the prompt, and a newly triggered one is paid in full.
-6. **Guards.** Three marked requests in a row without any cache read log
+   on the next turn, only at a different place. Lines that were also in one of the two requests
+   before (in stretches of at least 800 characters) are sent from the cache:
+   * in system blocks behind the stable prefix. Changing anything there means the history behind
+     it is written to the cache again, so these blocks are only touched on a turn where that
+     happens anyway (the history drops its oldest part every few turns), and then only by adding
+     a block at the end, or by redoing the blocks from the first one that has lost lines;
+   * on every other turn, in front of your newest message, where they then stay for as long as
+     that message is in the remembered history. They are written to the cache once, with that
+     message, and read from it afterwards.
+
+   Only what is new this turn goes in front of your message at full price, with `[…]` where
+   cached text was taken out. A lorebook entry JanitorAI stops sending stays where it is until
+   its block is redone: reading it from the cache costs a twentieth of sending it, writing its
+   block again costs more than sending it. A block is redone when a quarter of it has not been
+   sent for 12 messages, or one line of it for 24 (on the next turn the history is written again;
+   after 48 messages at the latest), or at once when almost half of all cached lore is gone.
+6. **A fixed end to the system prompt.** A marked block is cached differently when nothing
+   follows it. So the system prompt always ends with the same one-line unmarked block, and the
+   marked blocks in front of it are read from the cache whether or not a lore block was added.
+7. **JanitorAI's filler message.** When the trimmed chat would start with a bot reply, JanitorAI
+   puts a user message of one full stop in front. It comes and goes as the trimming moves, so the
+   proxy leaves it out (the first message sent is still a user message).
+8. **Guards.** Three marked requests in a row without any cache read log
    `[cache guard] off after 3 misses` and stop the marking, so you are not charged the write price
    for nothing. It comes back on when a request's prefix matches the previous one again. Separately,
    history marks pause (`[cache guard] history marks off`) when the history was read back on fewer
-   than 2 of the last 6 marked messages, and the lore blocks pause for 30 messages when they had to
-   be rebuilt 3 times within 10.
+   than 2 of the last 6 marked messages.
 
 Trade-offs of the default: the lorebook text lands right before your message instead of at the top,
 so the model may lean on it harder (if replies start reciting lore, set `VOLATILE_PLACEMENT=system`);
@@ -190,9 +204,9 @@ on turns with a large lorebook the proxy sends more history than JanitorAI did, 
 be larger than the context size set in JanitorAI; and if you edit or delete a message so old that
 JanitorAI no longer sends it, the proxy cannot see that and may go on sending the old version for a
 while (`ANCHOR_DROP=0` switches the remembered history off); and a lorebook entry JanitorAI stops
-sending can stay in the prompt for up to 12 more messages, so after editing a lorebook entry the old
-and the new wording can both be there for a few turns (`LORE_CACHE=off` sends the lorebook text
-exactly as it came, at full price).
+sending can stay in the prompt for some 25 to 50 more messages, so after editing a lorebook entry
+the old and the new wording can both be there for that long (`LORE_CACHE=off` sends the lorebook
+text exactly as it came, at full price; a restart of the service also clears it).
 
 ## Settings
 
@@ -205,7 +219,8 @@ All are environment variables on Render (service → **Environment**).
 | `CACHE_TTL` | `5m` | `5m` or `1h`. See below. |
 | `CACHE` | `on` | `off` sends requests without any breakpoints and drops no history, at the normal input price. |
 | `VOLATILE_PLACEMENT` | `end` | Where the part of the system text that changes every turn (lorebook, memory, scenario) is sent. `end`: in front of your newest message, so the history stays cacheable. `system`: left where JanitorAI put it. |
-| `LORE_CACHE` | `on` | Lorebook text that repeats from turn to turn is sent as cached system blocks (only with `VOLATILE_PLACEMENT=end`). `off`: all of the changing text is sent after the history at full price. |
+| `LORE_CACHE` | `on` | Lorebook text that repeats from turn to turn is sent from the cache, in system blocks or kept with the history (only with `VOLATILE_PLACEMENT=end`). `off`: all of the changing text is sent after the history at full price. |
+| `KEEP_AWAKE` | `120` | Minutes after your last message for which the proxy keeps its Render instance awake (it requests its own `/health` every 10 minutes). `0` switches it off. See below. |
 | `ANCHOR_DROP` | `0.33` | How much of the remembered history is dropped when it has outgrown JanitorAI's largest history (`0.33` = the oldest third). Smaller keeps more history but re-writes the cache more often; `0` remembers nothing and sends the history as JanitorAI trimmed it, which is then not cached. |
 | `EFFORT` | `medium` | Thinking depth on 5.x models: `low`, `medium`, `high`, `xhigh`, `max`, or empty for the model's default. Thinking tokens are billed as output; `low` is cheaper but gives thinner replies. |
 | `THINKING_HEADROOM` | `4096` | Extra `max_tokens` granted on thinking models so the reply isn't cut off before any text. `0` to disable. |
@@ -227,6 +242,18 @@ All are environment variables on Render (service → **Environment**).
 `5m` is cheapest if you reply within five minutes. If you often pause longer than that mid-chat,
 every pause means the whole prompt gets re-written at 1.25× — then `1h` works out cheaper.
 
+### Staying awake between messages (`KEEP_AWAKE`)
+
+Render's free plan stops the service after 15 minutes without a request. The proxy then forgets
+what it had learnt about the chat, so the first message afterwards is sent without the cache at the
+full price and the second writes everything to the cache again, even when Anthropic's 1-hour cache
+was still alive. To avoid that, the proxy requests its own public address every 10 minutes for
+`KEEP_AWAKE` minutes after your last message (120 by default), then lets the instance sleep. With
+its memory intact, the first message after a long break writes the cache straight away instead of
+one message later. The startup lines in the log say whether this is active (`awake : …`); it needs
+Render's `RENDER_EXTERNAL_URL` (set automatically) or your own `KEEP_AWAKE_URL`. It counts towards
+Render's free instance hours like any other running time.
+
 ## Running locally / other hosts
 
 ```
@@ -236,8 +263,8 @@ npm test       # caching tests with fake requests and a mock Anthropic server (c
 
 A `Dockerfile` is included for Railway, Fly.io, Koyeb or a VPS; set the same environment variables.
 The free Render tier spins the service down after 15 idle minutes, so the first message afterwards
-takes 30–60 s (JanitorAI may show a timeout — just resend). Render's *Starter* plan stays warm; some
-people keep a free instance awake with a free uptime monitor pinging `/health` every 10 minutes.
+takes 30–60 s (JanitorAI may show a timeout — just resend). Render's *Starter* plan stays warm; on the
+free plan the proxy keeps itself awake for a while after each message (`KEEP_AWAKE`, above).
 
 ## Troubleshooting
 
@@ -253,7 +280,8 @@ people keep a free instance awake with a free uptime monitor pinging `/health` e
 | `cached` is always 0 in the logs | Read the end of the `[usage` line: `breakpoints: none` means nothing has repeated yet (first message after a restart, or the whole prompt changes every turn); `no cache read: …` gives the reason otherwise, usually a pause longer than `CACHE_TTL`. |
 | A large `uncached` figure every turn | The `[prefix` line says how much `changing system text` there is and how much of it is `repeating lore … cached`. What is left over is text a lorebook, script or memory entry writes differently every turn, and that is paid in full. Lower the lorebook's token budget or scan depth in JanitorAI to shrink it. |
 | Replies recite lorebook text | The changing text is sent right before your message. Set `VOLATILE_PLACEMENT=system` to leave it at the top (the history is then mostly uncached). |
-| The bot still acts on lorebook text you changed or removed | A cached lorebook entry can stay for up to 12 messages after JanitorAI stops sending it. Set `LORE_CACHE=off` if that matters more than the saving. |
+| The bot still acts on lorebook text you changed or removed | A cached lorebook entry can stay for some 25 to 50 messages after JanitorAI stops sending it. Restart the service on Render (**Manual Deploy → Restart service**) to clear it at once, or set `LORE_CACHE=off` if that matters more than the saving. |
+| The first message after a break costs the full price | `first request since restart` in the `[prefix` line means Render had stopped the service. Check the `awake :` line at startup; raise `KEEP_AWAKE` if your breaks are longer than two hours. |
 | `[cache guard] history marks off for N messages` | The history was written to the cache but hardly ever read back (for example when earlier messages keep changing), so it is sent unmarked for a while. It retries by itself. |
 | `[cache guard] off after 3 misses` | Three marked requests in a row read nothing from the cache, so marking stopped. Usually pauses longer than `CACHE_TTL` (try `CACHE_TTL=1h`). It turns itself back on. |
 | *"Network error"* in JanitorAI when saving | JanitorAI quirk: Edit → Save Changes twice, Save Settings, reload, test again. |
