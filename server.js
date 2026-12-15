@@ -1176,13 +1176,15 @@ const PRICE_TABLE = [
   ['opus', 5, 0.1], ['sonnet', 3, 0.1], ['haiku', 1, 0.1],
 ];
 
+const OUTPUT_PRICE_MULT = 5; // output costs five times the input price on every model in the table
+
 function priceFor(model) {
   const m = String(model || '').toLowerCase();
   for (const [frag, base, readMult] of PRICE_TABLE) if (m.includes(frag)) return { base, readMult };
   return null;
 }
 
-const totals = { requests: 0, cacheRead: 0, cacheWrite: 0, uncached: 0, output: 0, savedUsd: 0, startedAt: new Date().toISOString() };
+const totals = { requests: 0, cacheRead: 0, cacheWrite: 0, uncached: 0, output: 0, savedUsd: 0, spentUsd: 0, startedAt: new Date().toISOString() };
 
 function recordUsage(model, usage, tag, cacheInfo, stopReason) {
   if (!usage) return;
@@ -1206,6 +1208,7 @@ function recordUsage(model, usage, tag, cacheInfo, stopReason) {
     const withCache = ((fresh + read * p.readMult + write * writeMult) * p.base) / 1e6;
     const saved = withoutCache - withCache;
     totals.savedUsd += saved;
+    totals.spentUsd += withCache + (out * p.base * OUTPUT_PRICE_MULT) / 1e6;
     savedTxt = ` | this turn: $${withCache.toFixed(4)} instead of $${withoutCache.toFixed(4)} | saved so far ≈ $${totals.savedUsd.toFixed(2)}`;
   }
   if (LOG_REQUESTS) {
@@ -1531,8 +1534,247 @@ async function handleJanitorTest(req, res, oaBody, auth) {
   sendOpenAIText(req, res, { id: msg.id || `chatcmpl-${crypto.randomUUID()}`, model: msg.model || body.model, text: 'TEST', stream: Boolean(oaBody.stream), usage: msg.usage });
 }
 
+// ----------------------------------------------------------------------------
+// In-chat commands
+// ----------------------------------------------------------------------------
+// A chat message can carry commands for the proxy, written as //name:
+//   //help   //status   //dice_roll 2d6+3   //dice_char on|off|this
+// They are taken out of the message before the model sees it. What the proxy has
+// to say is put in front of the reply between PROXY_OPEN and PROXY_CLOSE, and that
+// note is taken out again when the reply comes back as history.
+//
+// The whole message list is rewritten the same way on every request: a command is
+// removed wherever it stands, and the result of a dice roll is read back from the
+// note in the reply that followed it. So a message reads the same on every turn
+// and the cache is not disturbed. A message without commands or notes is not
+// touched at all. COMMANDS=off switches all of this off.
+const COMMANDS = env('COMMANDS', 'on').toLowerCase() !== 'off';
+const PROXY_OPEN = '​<proxy>\n';
+const PROXY_CLOSE = '\n​</proxy>';
+const PROXY_NOTE_RE = /​?<proxy>[\s\S]*?<\/proxy>[ \t]*\n*/g;
+const COMMAND_RE = /(^|\s)\/\/(help|status|aboutme|dice_help|dice_roll|roll|dice_char)(?!\w)(?:[ \t]+(?!\/\/)(\S+))?/gi;
+const DICE_LINE_RE = /^(?:🎲\s*)?((?:\d+)?d\d+(?:[+-]\d+)? roll: \d+(?: \+ \d+)*(?: [+-] \d+)?(?: = -?\d+)?)$/;
+const DICE_EXAMPLES = '//dice_roll d20, //dice_roll 2d6+3, //dice_roll 3d8-1';
+const HELP_TEXT = [
+  'Proxy commands. Type them in a chat message; they are taken out before the bot reads it.',
+  '//help : this list',
+  '//status : the proxy\'s settings and what the cache has saved since it last started',
+  `//dice_roll 2d6+3 : real dice, rolled by the proxy. You see the result at the top of the reply and the bot is told it. Other examples: ${DICE_EXAMPLES}`,
+  '//dice_char on | off | this : a hidden d20 roll for the character with every message, which the bot uses when it fits. "this" is for one message only.',
+  'A message with nothing but //help, //status or //dice_char on/off is answered by the proxy itself and costs nothing.',
+].join('\n');
+
+// Settings changed from the chat, per API key. Lost when the proxy restarts; the
+// last //dice_char on|off still in the chat is then taken as the starting value.
+const chatPrefs = new Map();
+function getPrefs(keyHash, fromChat) {
+  let p = chatPrefs.get(keyHash);
+  if (!p) {
+    p = { diceChar: fromChat === 'on' };
+    if (chatPrefs.size >= MAX_KEYS) chatPrefs.delete(chatPrefs.keys().next().value);
+    chatPrefs.set(keyHash, p);
+  }
+  return p;
+}
+
+function parseDice(arg) {
+  const m = /^(\d{1,3})?d(\d{1,4})(?:([+\-pm])(\d{1,4}))?$/i.exec(String(arg || ''));
+  if (!m) return null;
+  return {
+    count: clamp(parseInt(m[1] || '1', 10), 1, 100),
+    faces: clamp(parseInt(m[2], 10), 2, 1000),
+    extra: m[3] ? (/[+p]/i.test(m[3]) ? 1 : -1) * parseInt(m[4], 10) : 0,
+  };
+}
+
+// "2d6+3 roll: 4 + 3 + 3 = 10"; DICE_LINE_RE reads exactly this back.
+function rollDice({ count, faces, extra }) {
+  const rolls = Array.from({ length: count }, () => crypto.randomInt(1, faces + 1));
+  let s = `${count > 1 ? count : ''}d${faces}${extra > 0 ? `+${extra}` : extra < 0 ? `${extra}` : ''} roll: ${rolls.join(' + ')}`;
+  if (extra) s += ` ${extra < 0 ? '-' : '+'} ${Math.abs(extra)}`;
+  if (extra || rolls.length > 1) s += ` = ${rolls.reduce((a, b) => a + b, 0) + extra}`;
+  return s;
+}
+
+const diceNote = (results) => `[Dice rolled by the system for this message, not chosen by the user: ${results.join('; ')}.]`;
+const charDiceNote = (n) => `[Hidden dice, rolled by the system: the character's d20 roll for this turn is ${n}. One is made with every message. Use it only if it is relevant.]`;
+
+// Takes the commands out of one piece of text.
+function takeCommands(text) {
+  const found = [];
+  if (typeof text !== 'string' || !text.includes('//')) return { text, found };
+  const out = text.replace(COMMAND_RE, (all, lead, rawName, arg) => {
+    let name = rawName.toLowerCase();
+    if (name === 'aboutme') name = 'status';
+    if (name === 'roll') name = 'dice_roll';
+    let value = null;
+    if (name === 'dice_roll') value = parseDice(arg);
+    else if (name === 'dice_char' && /^(on|off|this)$/i.test(arg || '')) value = arg.toLowerCase();
+    found.push({ name, value, raw: arg || '' });
+    return value || !arg ? '' : lead + arg; // a word that is not this command's argument stays in the message
+  });
+  return found.length ? { text: out.trim(), found } : { text, found };
+}
+
+const textsOf = (m) => (typeof m.content === 'string' ? [m.content]
+  : Array.isArray(m.content) ? m.content.filter((p) => p && p.type === 'text' && typeof p.text === 'string').map((p) => p.text) : []);
+function mapTexts(m, fn) {
+  if (typeof m.content === 'string') return { ...m, content: fn(m.content) };
+  if (Array.isArray(m.content)) return { ...m, content: m.content.map((p) => (p && p.type === 'text' && typeof p.text === 'string' ? { ...p, text: fn(p.text) } : p)) };
+  return m;
+}
+function addText(m, extra) {
+  if (typeof m.content === 'string') return { ...m, content: m.content.trim() ? `${m.content}\n\n${extra}` : extra };
+  if (Array.isArray(m.content)) return { ...m, content: [...m.content, { type: 'text', text: extra }] };
+  return { ...m, content: extra };
+}
+const hasContent = (m) => (typeof m.content === 'string' ? m.content.trim().length > 0
+  : Array.isArray(m.content) && m.content.some((p) => p && (p.type !== 'text' || (typeof p.text === 'string' && p.text.trim().length > 0))));
+
+function statusText(model, prefs) {
+  const totalIn = totals.cacheRead + totals.cacheWrite + totals.uncached;
+  const up = Math.floor(process.uptime() / 60);
+  const upTxt = up >= 60 ? `${Math.floor(up / 60)} h ${up % 60} min` : `${up} min`;
+  const lines = [
+    `Claude caching proxy v${VERSION}`,
+    `Model: ${model || 'not given'} | effort: ${EFFORT || 'model default'} | room for thinking: ${THINKING_HEADROOM} tokens`,
+    `Cache: ${CACHING ? `on, kept for ${CACHE_TTL} after the last message` : 'off'} | stays awake: ${KEEP_AWAKE_MIN && SELF_URL ? `${KEEP_AWAKE_MIN} min after the last message` : 'no'}`,
+    `Character dice (//dice_char): ${prefs.diceChar ? 'on' : 'off'}`,
+  ];
+  if (totals.requests) {
+    lines.push(`Since the proxy started ${upTxt} ago: ${totals.requests} replies, ${totalIn ? Math.round((100 * totals.cacheRead) / totalIn) : 0}% of the input read from the cache.`);
+    if (totals.spentUsd) lines.push(`Cost in that time: about $${totals.spentUsd.toFixed(2)}. Without the cache it would have been about $${(totals.spentUsd + totals.savedUsd).toFixed(2)}.`);
+  } else {
+    lines.push(`The proxy started ${upTxt} ago and has not answered a message since.`);
+  }
+  return lines.join('\n');
+}
+
+// Rewrites oa.messages (OpenAI format) and says what to do with this request:
+//   reply     text the proxy answers with itself, without calling the model
+//   prefix    proxy note to put in front of the model's reply
+//   charRoll  add a hidden character roll to this turn
+function applyCommands(oa, keyHash, tag) {
+  const msgs = Array.isArray(oa.messages) ? oa.messages : null;
+  if (!COMMANDS || !msgs) return null;
+
+  let newest = -1; // the user message being answered: the last one, with no reply after it
+  for (let i = msgs.length - 1; i >= 0; i--) {
+    const role = msgs[i] && msgs[i].role;
+    if (role === 'assistant') break;
+    if (role === 'user') { newest = i; break; }
+  }
+
+  const out = msgs.slice();
+  let changed = false;
+  let fromChat = null; // the last //dice_char on|off in the earlier messages
+  let now = [];        // the commands in the newest message
+  const asked = new Set(); // earlier user messages that asked for a dice roll
+  for (let i = 0; i < msgs.length; i++) {
+    const m = msgs[i];
+    if (!m || typeof m !== 'object') continue;
+    if (m.role === 'user') {
+      if (!textsOf(m).some((t) => t.includes('//'))) continue;
+      const found = [];
+      const cleaned = mapTexts(m, (t) => { const r = takeCommands(t); found.push(...r.found); return r.text; });
+      if (!found.length) continue;
+      out[i] = cleaned;
+      changed = true;
+      if (i === newest) now = found;
+      else {
+        for (const c of found) if (c.name === 'dice_char' && (c.value === 'on' || c.value === 'off')) fromChat = c.value;
+        if (found.some((c) => c.name === 'dice_roll' && c.value)) asked.add(i);
+      }
+    } else if (m.role === 'assistant') {
+      if (!textsOf(m).some((t) => t.includes('<proxy>'))) continue;
+      const notes = [];
+      out[i] = mapTexts(m, (t) => {
+        let hit = false;
+        const rest = t.replace(PROXY_NOTE_RE, (note) => { notes.push(note); hit = true; return ''; });
+        return hit ? rest.replace(/^\s+/, '') : t;
+      });
+      if (!notes.length) { out[i] = m; continue; }
+      changed = true;
+      // The dice this note reports were rolled for the user message it answers.
+      const results = [];
+      for (const note of notes) for (const line of note.split('\n')) { const d = DICE_LINE_RE.exec(line.trim()); if (d) results.push(d[1]); }
+      if (results.length) {
+        let j = i - 1;
+        while (j >= 0 && out[j] && out[j].role !== 'user' && out[j].role !== 'assistant') j--;
+        if (asked.has(j)) out[j] = addText(out[j], diceNote(results));
+      }
+    }
+  }
+
+  // A trimmed chat that starts with an answer of the proxy's own: the frontend's
+  // filler message in front of it goes with it.
+  if (changed) {
+    const chat = [];
+    for (let i = 0; i < out.length && chat.length < 2; i++) if (out[i] && (out[i].role === 'user' || out[i].role === 'assistant')) chat.push(i);
+    const [h, k] = chat;
+    if (k !== undefined && out[h].role === 'user' && typeof out[h].content === 'string' && /^[^\p{L}\p{N}]{1,3}$/u.test(out[h].content.trim())
+      && out[k].role === 'assistant' && out[k] !== msgs[k] && !hasContent(out[k])) out[h] = { ...out[h], content: '' };
+  }
+
+  const prefs = getPrefs(keyHash, fromChat);
+  const lines = [];
+  const results = [];
+  let once = false;
+  let wantsText = false; // a command that only makes sense with a message for the bot
+  for (const c of now) {
+    if (c.name === 'help' || c.name === 'dice_help') { if (!lines.includes(HELP_TEXT)) lines.push(HELP_TEXT); }
+    else if (c.name === 'status') lines.push(statusText(normaliseModel(oa.model), prefs));
+    else if (c.name === 'dice_roll') {
+      if (c.value) results.push(rollDice(c.value));
+      else lines.push(`Could not read the dice${c.raw ? ` "${c.raw.slice(0, 40)}"` : ''}. Examples: ${DICE_EXAMPLES}`);
+    } else if (c.name === 'dice_char') {
+      if (c.value === 'this') { once = true; wantsText = true; }
+      else if (c.value) {
+        prefs.diceChar = c.value === 'on';
+        lines.push(`Character dice ${c.value}. ${c.value === 'on' ? 'From now on a hidden d20 is rolled for the character with every message.' : 'No more hidden rolls for the character.'}`);
+      } else lines.push('Use //dice_char on, //dice_char off or //dice_char this.');
+    }
+  }
+
+  const answered = newest >= 0 && now.length > 0;
+  const direct = answered && !results.length && !hasContent(out[newest]);
+  if (direct && wantsText && once) lines.push('//dice_char this is for one message: write it in the same message as what you want to say to the bot.');
+  if (results.length) out[newest] = addText(out[newest], diceNote(results));
+  if (changed) oa.messages = out;
+
+  const shown = [...lines, ...results.map((r) => `🎲 ${r}`)];
+  const note = shown.length ? PROXY_OPEN + shown.join('\n') + PROXY_CLOSE : '';
+  if (answered && LOG_REQUESTS) {
+    console.log(`[command key=…${tag}] ${now.map((c) => `//${c.name}${c.raw ? ` ${c.raw.slice(0, 20)}` : ''}`).join(', ')}${results.length ? ` -> ${results.join('; ')}` : ''}${direct ? ' | answered by the proxy, nothing sent to Anthropic' : ''}`);
+  }
+  return {
+    reply: direct ? note : null,
+    prefix: !direct && note ? `${note}\n\n` : '',
+    charRoll: !direct && newest >= 0 && (once || prefs.diceChar),
+  };
+}
+
+// Adds text for this turn only at the very end of the request, behind every cache
+// breakpoint. The message object is replaced, not changed: the one in the
+// remembered history must stay as it is.
+function addTurnNote(body, text) {
+  const i = body.messages.length - 1;
+  const m = body.messages[i];
+  if (!m || m.role !== 'user' || !Array.isArray(m.content)) return false;
+  body.messages[i] = { ...m, content: [...m.content, { type: 'text', text }] };
+  return true;
+}
+
 async function handleChatCompletions(req, res, oaBody, auth) {
   if (isJanitorTest(oaBody)) return handleJanitorTest(req, res, oaBody, auth);
+
+  const keyHash = sha1(auth.key);
+  const cmd = applyCommands(oaBody, keyHash, auth.tag);
+  if (cmd && cmd.reply) {
+    stayAwake();
+    return sendOpenAIText(req, res, { id: `chatcmpl-${crypto.randomUUID()}`, model: normaliseModel(oaBody.model) || 'proxy', text: cmd.reply, stream: Boolean(oaBody.stream) });
+  }
+  const prefix = cmd ? cmd.prefix : '';
 
   let body;
   try { body = openaiToAnthropic(oaBody); } catch (e) {
@@ -1541,7 +1783,8 @@ async function handleChatCompletions(req, res, oaBody, auth) {
   if (!body.model) return sendError(req, res, 400, 'Missing "model". Put a Claude model id (e.g. claude-sonnet-5-5) in the Model field.', 'openai');
 
   const compat = applyModelCompat(body);
-  const cacheInfo = applyCaching(body, sha1(auth.key), auth.tag);
+  const cacheInfo = applyCaching(body, keyHash, auth.tag);
+  if (cmd && cmd.charRoll) addTurnNote(body, charDiceNote(crypto.randomInt(1, 21)));
   stayAwake();
   if (compat.length) cacheInfo.compat = compat;
   const ac = abortOnClientClose(res);
@@ -1575,7 +1818,7 @@ async function handleChatCompletions(req, res, oaBody, auth) {
       object: 'chat.completion',
       created,
       model: msg.model || body.model,
-      choices: [{ index: 0, message: { role: 'assistant', content: text }, finish_reason: mapStopReason(msg.stop_reason) || 'stop' }],
+      choices: [{ index: 0, message: { role: 'assistant', content: prefix + text }, finish_reason: mapStopReason(msg.stop_reason) || 'stop' }],
       usage: openaiUsage(msg.usage),
     });
   }
@@ -1602,15 +1845,18 @@ async function handleChatCompletions(req, res, oaBody, auth) {
     choices: [{ index: 0, delta, finish_reason }], ...extra,
   });
 
+  // The first chunk carries the role, and the proxy's own note when there is one.
+  const start = () => { if (!sentRole) { sentRole = true; send(chunk({ role: 'assistant', content: prefix })); } };
+
   const tracker = makeSseUsageTracker((evt) => {
     switch (evt.type) {
       case 'message_start':
         if (evt.message) { id = evt.message.id || id; model = evt.message.model || model; }
-        if (!sentRole) { sentRole = true; send(chunk({ role: 'assistant', content: '' })); }
+        start();
         break;
       case 'content_block_delta':
         if (evt.delta && evt.delta.type === 'text_delta' && evt.delta.text) {
-          if (!sentRole) { sentRole = true; send(chunk({ role: 'assistant', content: '' })); }
+          start();
           sentText = true;
           send(chunk({ content: evt.delta.text }));
         }
@@ -1634,7 +1880,8 @@ async function handleChatCompletions(req, res, oaBody, auth) {
   }
   const r = tracker.result();
   if (!res.writableEnded && !ac.signal.aborted) {
-    if (!sentText) send(chunk({ role: sentRole ? undefined : 'assistant', content: emptyReplyNote(stopReason) }));
+    start();
+    if (!sentText) send(chunk({ content: emptyReplyNote(stopReason) }));
     send(chunk({}, finish || 'stop', { usage: openaiUsage(r.usage) }));
     res.write('data: [DONE]\n\n');
   }
@@ -1808,9 +2055,10 @@ if (require.main === module) {
     console.log(`  mode     : ${SERVER_KEY_USABLE ? 'server-key — clients send PROXY_KEY, Anthropic key stays on the server' : 'bring-your-own-key — clients send their own sk-ant- key'}`);
     console.log(`  cache TTL: ${CACHE_TTL}`);
     console.log(`  caching  : ${CACHING ? 'on' : 'OFF (CACHE=off)'} | anchor drop: ${ANCHOR_DROP} | changing system text: ${VOLATILE_PLACEMENT === 'end' ? 'moved to the end (VOLATILE_PLACEMENT=end)' : 'left in place (VOLATILE_PLACEMENT=system)'} | repeating lore: ${LORE_CACHE && VOLATILE_PLACEMENT === 'end' ? 'cached' : 'not cached'} | effort: ${EFFORT || 'model default'} | thinking headroom: ${THINKING_HEADROOM} | prefix diagnostics: ${DEBUG_PREFIX ? 'on' : 'off'}`);
+    console.log(`  commands : ${COMMANDS ? 'on (//help in a chat message lists them)' : 'off (COMMANDS=off)'}`);
     console.log(`  awake    : ${!KEEP_AWAKE_MIN ? 'not kept awake (KEEP_AWAKE=0)' : SELF_URL ? `kept awake for ${KEEP_AWAKE_MIN} min after the last message (KEEP_AWAKE), by requesting ${SELF_URL}/health` : 'not kept awake (no public address known: not on Render, and KEEP_AWAKE_URL is not set)'}`);
     for (const w of CONFIG_WARNINGS) console.log(`  WARNING  : ${w}`);
   });
 }
 
-module.exports = { SYSTEM_END, server, stayAwake, applyCaching, noteCacheResult, openaiToAnthropic, detectTrailing, normaliseModel, isJanitorTest, memory }; // for tests
+module.exports = { SYSTEM_END, PROXY_OPEN, PROXY_CLOSE, server, stayAwake, applyCommands, addTurnNote, chatPrefs, applyCaching, noteCacheResult, openaiToAnthropic, detectTrailing, normaliseModel, isJanitorTest, memory }; // for tests

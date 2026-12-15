@@ -208,6 +208,37 @@ sending can stay in the prompt for some 25 to 50 more messages, so after editing
 the old and the new wording can both be there for that long (`LORE_CACHE=off` sends the lorebook
 text exactly as it came, at full price; a restart of the service also clears it).
 
+## Commands you can type in the chat
+
+Write these in a normal chat message in JanitorAI. The proxy takes them out before the bot reads the
+message. What the proxy has to tell you appears at the top of the reply between `<proxy>` and
+`</proxy>`; that note is yours to read and is removed again before the bot sees the chat history.
+
+| Command | What it does |
+|---|---|
+| `//help` | Lists the commands. |
+| `//status` (or `//aboutme`) | Shows the proxy's settings, whether character dice are on, and what the chat has cost and what the cache has saved since the proxy last started. |
+| `//dice_roll 2d6+3` (or `//roll`) | The proxy rolls real dice: `d20`, `2d6`, `3d8-1`, `4d6+2` (`p` and `m` also work for plus and minus). You see the result at the top of the reply, and the bot is told the result together with your message, so neither of you can pick the number. Up to 100 dice with up to 1000 faces. |
+| `//dice_char on` / `off` / `this` | A hidden d20 roll for the character with every message, which the bot uses when it fits the scene. `this` rolls for one message only. You are not shown these rolls. |
+
+A message that holds nothing but `//help`, `//status` or `//dice_char on/off` is answered by the
+proxy itself: nothing is sent to Anthropic and it costs nothing. Put a command in the same message as
+your text and the bot answers as usual.
+
+None of this disturbs the cache: commands and notes are removed the same way on every turn, a dice
+result stays attached to the message it was rolled for, and the hidden character roll is added at the
+very end of the request, behind everything that is cached. A regenerated reply rolls again.
+
+`//dice_char on` is remembered per API key while the proxy runs. After a restart the proxy takes the
+last `//dice_char on` or `off` it finds in the chat JanitorAI sends; if that message has been trimmed
+away, type it again. `COMMANDS=off` switches all commands off.
+
+There is no "assistant prefill" switch. Current Claude models (Opus 5.5, Sonnet 5.5, Haiku 5.5 and
+others) reject a request that ends with a pre-written start of the bot's reply, and prefills written
+to get around the model's content rules are not something this proxy adds. To steer how replies are
+written (length, format, staying in character), use JanitorAI's custom prompt or the bot definition;
+the proxy passes both on unchanged.
+
 ## Settings
 
 All are environment variables on Render (service → **Environment**).
@@ -220,6 +251,7 @@ All are environment variables on Render (service → **Environment**).
 | `CACHE` | `on` | `off` sends requests without any breakpoints and drops no history, at the normal input price. |
 | `VOLATILE_PLACEMENT` | `end` | Where the part of the system text that changes every turn (lorebook, memory, scenario) is sent. `end`: in front of your newest message, so the history stays cacheable. `system`: left where JanitorAI put it. |
 | `LORE_CACHE` | `on` | Lorebook text that repeats from turn to turn is sent from the cache, in system blocks or kept with the history (only with `VOLATILE_PLACEMENT=end`). `off`: all of the changing text is sent after the history at full price. |
+| `COMMANDS` | `on` | The `//` commands you can type in a chat message (see above). `off` passes every message on as it is. |
 | `KEEP_AWAKE` | `120` | Minutes after your last message for which the proxy keeps its Render instance awake (it requests its own `/health` every 10 minutes). `0` switches it off. See below. |
 | `ANCHOR_DROP` | `0.33` | How much of the remembered history is dropped when it has outgrown JanitorAI's largest history (`0.33` = the oldest third). Smaller keeps more history but re-writes the cache more often; `0` remembers nothing and sends the history as JanitorAI trimmed it, which is then not cached. |
 | `EFFORT` | `medium` | Thinking depth on 5.x models: `low`, `medium`, `high`, `xhigh`, `max`, or empty for the model's default. Thinking tokens are billed as output; `low` is cheaper but gives thinner replies. |

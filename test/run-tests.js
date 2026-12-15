@@ -15,6 +15,16 @@ const mock = http.createServer((req, res) => {
   req.on('data', (c) => { raw += c; });
   req.on('end', () => {
     upstreamBodies.push(JSON.parse(raw));
+    const usage = { input_tokens: 10, cache_read_input_tokens: upstreamCacheRead, cache_creation_input_tokens: upstreamCacheRead ? 0 : 500, output_tokens: 5 };
+    if (upstreamBodies[upstreamBodies.length - 1].stream) {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      const ev = (o) => res.write(`event: ${o.type}\ndata: ${JSON.stringify(o)}\n\n`);
+      ev({ type: 'message_start', message: { id: 'msg_test', model: 'claude-opus-5-5', usage } });
+      ev({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'o' } });
+      ev({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'k' } });
+      ev({ type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 5 } });
+      return res.end();
+    }
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({
       id: 'msg_test', type: 'message', role: 'assistant', model: 'claude-opus-5-5', stop_reason: 'end_turn',
@@ -564,6 +574,202 @@ test('CACHE=off adds no breakpoints and drops no history', () => {
     }
     console.log('ok');`;
   const out = execFileSync(process.execPath, ['-e', script], { env: { ...process.env, CACHE: 'off', DEBUG_PREFIX: 'false' } }).toString();
+  assert.strictEqual(out.trim(), 'ok');
+});
+
+// ---- in-chat commands -------------------------------------------------------
+const NOTE = (text) => proxy.PROXY_OPEN + text + proxy.PROXY_CLOSE;
+const DICE = /(?:\d+)?d\d+(?:[+-]\d+)? roll: \d+(?: \+ \d+)*(?: [+-] \d+)?(?: = -?\d+)?/;
+
+// A chat written out message by message, the way JanitorAI keeps it.
+function chatRequest(chat, { stream = false } = {}) {
+  return { model: 'claude-opus-5-5', max_tokens: 500, stream, messages: [{ role: 'system', content: STABLE + SCENARIO }, ...chat] };
+}
+async function post(key, oa) {
+  const { port } = proxy.server.address();
+  upstreamBodies.length = 0;
+  const res = await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: `Bearer sk-ant-${key}` },
+    body: JSON.stringify(oa),
+  });
+  assert.strictEqual(res.status, 200);
+  if (oa.stream) {
+    const raw = await res.text();
+    const chunks = raw.split('\n').filter((l) => l.startsWith('data: {')).map((l) => JSON.parse(l.slice(6)));
+    return { text: chunks.map((c) => (c.choices && c.choices[0].delta.content) || '').join(''), chunks, sent: upstreamBodies.slice() };
+  }
+  const json = await res.json();
+  return { text: json.choices[0].message.content, sent: upstreamBodies.slice() };
+}
+const longChat = (n) => {
+  const chat = [{ role: 'assistant', content: 'Greeting: Oi. What do you want, nerd?' }];
+  for (let i = 1; i <= n; i++) {
+    chat.push({ role: 'user', content: `User message ${i}: tell me more about day ${i}.` });
+    chat.push({ role: 'assistant', content: `Bot reply ${i}: ${'He scoffs and keeps talking. '.repeat(6)}(${i})` });
+  }
+  return chat;
+};
+
+test('commands: a message without commands or proxy notes is passed on untouched', () => {
+  const oa = chatRequest([...longChat(3), { role: 'user', content: 'See https://example.com//help and a // comment, 2d6 too.' }]);
+  const before = JSON.stringify(oa);
+  const messages = oa.messages;
+  const r = proxy.applyCommands(oa, 'untouched', 'test');
+  assert.strictEqual(JSON.stringify(oa), before);
+  assert.strictEqual(oa.messages, messages, 'the list itself is not replaced');
+  assert.deepStrictEqual(r, { reply: null, prefix: '', charRoll: false });
+});
+
+test('commands: several commands in one message are all read, also one straight after another', () => {
+  const oa = chatRequest([...longChat(1), { role: 'user', content: '//dice_help //dice_char\n//roll 2d6p3 I jump. //DICE_CHAR this' }]);
+  const r = proxy.applyCommands(oa, 'several', 'test');
+  const text = oa.messages[oa.messages.length - 1].content;
+  assert.ok(/^I jump\.\n\n\[Dice rolled by the system for this message, not chosen by the user: 2d6\+3 roll: \d \+ \d \+ 3 = \d+\.\]$/.test(text), text);
+  assert.ok(r.prefix.includes('//help : this list') && r.prefix.includes('Use //dice_char on, //dice_char off or //dice_char this.') && r.prefix.includes('🎲 2d6+3 roll: '), r.prefix);
+  assert.strictEqual(r.reply, null);
+  assert.strictEqual(r.charRoll, true);
+});
+
+test('commands: //help and //status alone are answered by the proxy, nothing is sent to Anthropic, and the exchange is left out afterwards', async () => {
+  const chat = longChat(4);
+  const before = await post('cmd-help', chatRequest([...chat, { role: 'user', content: 'Go on.' }]));
+  assert.strictEqual(before.sent.length, 1);
+
+  const help = await post('cmd-help', chatRequest([...chat, { role: 'user', content: '//help' }]));
+  assert.strictEqual(help.sent.length, 0, 'no request to Anthropic for //help');
+  assert.ok(help.text.startsWith(proxy.PROXY_OPEN) && help.text.endsWith(proxy.PROXY_CLOSE), 'the answer is a proxy note');
+  assert.ok(help.text.includes('//dice_roll') && help.text.includes('//dice_char'));
+
+  const status = await post('cmd-help', chatRequest([...chat, { role: 'user', content: ' //aboutme ' }], { stream: true }));
+  assert.strictEqual(status.sent.length, 0, 'no request to Anthropic for //status');
+  assert.ok(status.text.includes('Claude caching proxy v') && status.text.includes('Character dice (//dice_char): off'), status.text);
+
+  // The chat goes on: JanitorAI now sends the command and the proxy's answer as history.
+  const after = await post('cmd-help', chatRequest([...chat, { role: 'user', content: '//help' }, { role: 'assistant', content: help.text }, { role: 'user', content: 'Go on.' }]));
+  assert.strictEqual(after.sent.length, 1);
+  assert.strictEqual(strip(after.sent[0].messages), strip(before.sent[0].messages), 'the same messages as without the //help exchange');
+  assert.ok(!JSON.stringify(after.sent[0]).includes('proxy>'), 'no proxy note reaches the model');
+});
+
+test('commands: //dice_roll is rolled by the proxy, shown in front of the reply, and reads the same when it comes back as history', async () => {
+  const chat = longChat(6);
+  await post('cmd-dice', chatRequest([...chat.slice(0, -2), { role: 'user', content: 'Warm-up.' }]));
+  await post('cmd-dice', chatRequest([...chat, { role: 'user', content: 'Warm-up two.' }]));
+
+  const ask = { role: 'user', content: 'I swing at him. //dice_roll 2d6+3 Then I duck. //roll d20' };
+  const r1 = await post('cmd-dice', chatRequest([...chat, ask]));
+  assert.strictEqual(r1.sent.length, 1);
+  const sentUser = r1.sent[0].messages[r1.sent[0].messages.length - 1];
+  const userText = textOf(sentUser);
+  assert.ok(userText.startsWith('I swing at him. Then I duck.\n\n[Dice rolled by the system'), userText);
+  assert.ok(!userText.includes('//'), 'the commands are gone');
+  const rolled = userText.match(new RegExp(DICE.source, 'g'));
+  assert.strictEqual(rolled.length, 2);
+  const m = /^2d6\+3 roll: (\d) \+ (\d) \+ 3 = (\d+)$/.exec(rolled[0]);
+  assert.ok(m && Number(m[1]) + Number(m[2]) + 3 === Number(m[3]) && m[1] >= 1 && m[1] <= 6, rolled[0]);
+  assert.ok(/^d20 roll: ([1-9]|1\d|20)$/.test(rolled[1]), rolled[1]);
+  assert.strictEqual(r1.text, NOTE(`🎲 ${rolled[0]}\n🎲 ${rolled[1]}`) + '\n\nok', 'the user sees both results in front of the reply');
+
+  // Next turn: the raw message with its commands and the reply with the note come back.
+  const next = [...chat, ask, { role: 'assistant', content: r1.text }, { role: 'user', content: 'And then?' }];
+  const r2 = await post('cmd-dice', chatRequest(next));
+  const sent2 = r2.sent[0].messages;
+  assert.strictEqual(strip(sent2.slice(0, r1.sent[0].messages.length)), strip(r1.sent[0].messages), 'everything sent last turn is sent again unchanged');
+  assert.strictEqual(textOf(sent2[sent2.length - 2]), 'ok', 'the note is taken out of the reply');
+  assert.ok(!r2.text.includes('proxy>'), 'no note on a reply without commands');
+
+  // And the turn after that the history is still only added to (so it can be read from the cache).
+  const r3 = await post('cmd-dice', chatRequest([...next, { role: 'assistant', content: r2.text }, { role: 'user', content: 'Go on.' }]));
+  assert.strictEqual(strip(r3.sent[0].messages.slice(0, sent2.length)), strip(sent2));
+  assert.ok(marksIn(r3.sent[0]).some((x) => x.startsWith('msg[')), 'and the history is marked for the cache: ' + marksIn(r3.sent[0]).join(','));
+});
+
+test('commands: a streamed reply starts with the proxy note; dice that cannot be read are explained', async () => {
+  const chat = longChat(2);
+  const r = await post('cmd-stream', chatRequest([...chat, { role: 'user', content: 'I try the lock. //dice_roll d20' }], { stream: true }));
+  assert.ok(/^\u200b<proxy>\n🎲 d20 roll: \d+\n\u200b<\/proxy>\n\nok$/.test(r.text), JSON.stringify(r.text));
+  assert.strictEqual(r.chunks[0].choices[0].delta.role, 'assistant');
+
+  const bad = await post('cmd-stream', chatRequest([...chat, { role: 'user', content: 'I try again. //dice_roll lots' }]));
+  assert.ok(bad.text.includes('Could not read the dice "lots"') && bad.text.endsWith('\n\nok'), bad.text);
+  assert.strictEqual(textOf(bad.sent[0].messages[bad.sent[0].messages.length - 1]), 'I try again. lots', 'a word that is not dice stays in the message');
+});
+
+test('commands: //dice_char adds a hidden roll for this turn only, behind every cache mark, and never to the remembered history', async () => {
+  const chat = longChat(6);
+  const lastOf = (r) => r.sent[0].messages[r.sent[0].messages.length - 1];
+  const hidden = (r) => lastOf(r).content.filter((b) => b.text.startsWith('[Hidden dice'));
+
+  const r0 = await post('cmd-char', chatRequest([...chat.slice(0, -2), { role: 'user', content: 'Warm-up.' }]));
+  assert.strictEqual(hidden(r0).length, 0, 'off to begin with');
+
+  const on = await post('cmd-char', chatRequest([...chat, { role: 'user', content: '//dice_char on' }]));
+  assert.strictEqual(on.sent.length, 0, 'switching it on costs nothing');
+  assert.ok(on.text.includes('Character dice on'), on.text);
+
+  const hist = [...chat, { role: 'user', content: '//dice_char on' }, { role: 'assistant', content: on.text }];
+  const r1 = await post('cmd-char', chatRequest([...hist, { role: 'user', content: 'I walk in.' }]));
+  assert.strictEqual(hidden(r1).length, 1);
+  assert.ok(/d20 roll for this turn is ([1-9]|1\d|20)\./.test(hidden(r1)[0].text), hidden(r1)[0].text);
+  const blocks = lastOf(r1).content;
+  assert.strictEqual(blocks[blocks.length - 1], hidden(r1)[0], 'the roll is the very last thing in the request');
+  assert.ok(!hidden(r1)[0].cache_control, 'and carries no cache mark');
+  assert.ok(!r1.text.includes('proxy>'), 'the roll is not shown to the user');
+
+  const hist2 = [...hist, { role: 'user', content: 'I walk in.' }, { role: 'assistant', content: r1.text }];
+  const r2 = await post('cmd-char', chatRequest([...hist2, { role: 'user', content: 'I sit down.' }]));
+  assert.strictEqual(hidden(r2).length, 1, 'a new roll every turn');
+  const earlier = r2.sent[0].messages.slice(0, -1);
+  assert.ok(!JSON.stringify(earlier).includes('Hidden dice'), 'last turn\'s roll is not sent again');
+  assert.strictEqual(strip(earlier.slice(0, r1.sent[0].messages.length - 1)), strip(r1.sent[0].messages.slice(0, -1)), 'the history before it is unchanged');
+  assert.strictEqual(textOf(earlier[earlier.length - 2]), 'I walk in.', 'the earlier message is sent as the user wrote it');
+
+  const off = await post('cmd-char', chatRequest([...hist2, { role: 'user', content: 'I sit down. //dice_char off' }]));
+  assert.strictEqual(hidden(off).length, 0);
+  assert.ok(off.text.startsWith(NOTE('Character dice off. No more hidden rolls for the character.') + '\n\n'), off.text);
+
+  const once = await post('cmd-char', chatRequest([...hist2, { role: 'user', content: 'I sit down. //dice_char this' }]));
+  assert.strictEqual(hidden(once).length, 1, '"this" rolls for one message');
+  assert.strictEqual(once.text, 'ok');
+  const after = await post('cmd-char', chatRequest([...hist2, { role: 'user', content: 'I sit down. //dice_char this' }, { role: 'assistant', content: 'ok' }, { role: 'user', content: 'Next.' }]));
+  assert.strictEqual(hidden(after).length, 0, 'and not for the one after');
+});
+
+test('commands: after a restart //dice_char is read back from the chat', async () => {
+  const chat = [...longChat(2), { role: 'user', content: 'Let us play. //dice_char on' }, { role: 'assistant', content: NOTE('Character dice on.') + '\n\nFine.' }];
+  proxy.chatPrefs.clear();
+  const r = await post('cmd-restart', chatRequest([...chat, { role: 'user', content: 'I open the door.' }]));
+  const last = r.sent[0].messages[r.sent[0].messages.length - 1];
+  assert.ok(textOf(last).includes('[Hidden dice'), textOf(last));
+  assert.strictEqual(textOf(r.sent[0].messages[r.sent[0].messages.length - 3]), 'Let us play.');
+  assert.strictEqual(textOf(r.sent[0].messages[r.sent[0].messages.length - 2]), 'Fine.');
+});
+
+test('commands: a trimmed chat that starts with the proxy\'s own answer, or with the reply to a dice roll', () => {
+  const sent = (chat) => {
+    const oa = chatRequest(chat);
+    proxy.applyCommands(oa, 'cmd-trim', 'test');
+    return proxy.openaiToAnthropic(oa).messages.map((m) => `${m.role}: ${textOf(m)}`);
+  };
+  const rest = [{ role: 'user', content: 'Go on.' }, { role: 'assistant', content: 'Fine.' }, { role: 'user', content: 'And?' }];
+  assert.deepStrictEqual(sent([{ role: 'user', content: '.' }, { role: 'assistant', content: NOTE('Character dice on.') }, ...rest]),
+    ['user: Go on.', 'assistant: Fine.', 'user: And?'], 'the filler goes with the answer it stood in front of');
+  assert.deepStrictEqual(sent([{ role: 'user', content: '.' }, { role: 'assistant', content: NOTE('🎲 d20 roll: 7') + '\n\nHe ducks.' }, ...rest]),
+    ['user: .', 'assistant: He ducks.', 'user: Go on.', 'assistant: Fine.', 'user: And?'], 'a dice result is not hung on a message that did not ask for it');
+  assert.deepStrictEqual(sent([{ role: 'user', content: '... //dice_roll d20' }, { role: 'assistant', content: NOTE('🎲 d20 roll: 7') + '\n\nHe ducks.' }, ...rest]).slice(0, 2),
+    ['user: ...\n\n[Dice rolled by the system for this message, not chosen by the user: d20 roll: 7.]', 'assistant: He ducks.']);
+});
+
+test('COMMANDS=off leaves the messages as they are', () => {
+  const script = `
+    const p = require(${JSON.stringify(path.join(__dirname, '..', 'server.js'))});
+    const oa = { model: 'claude-opus-5-5', messages: [{ role: 'user', content: 'Hi //help //dice_roll d20' }] };
+    const before = JSON.stringify(oa);
+    if (p.applyCommands(oa, 'k', 't') !== null) throw new Error('commands handled with COMMANDS=off');
+    if (JSON.stringify(oa) !== before) throw new Error('message changed with COMMANDS=off');
+    console.log('ok');`;
+  const out = execFileSync(process.execPath, ['-e', script], { env: { ...process.env, COMMANDS: 'off', DEBUG_PREFIX: 'false' } }).toString();
   assert.strictEqual(out.trim(), 'ok');
 });
 
